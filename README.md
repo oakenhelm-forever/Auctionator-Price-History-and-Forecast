@@ -2,8 +2,6 @@
 
 Charts the price history Auctionator already records from your scans, and adds a trend line and a 7-day forecast.
 
-IMPORTANT: If it wasn't obvious, this is an AI slop-on. And, I think you should know that for full transparency. There was nothing that did a good job of tracking price history and previous buy values, so I wanted a simple tool to do that, which this is. 
-
 ## Install
 1. Unzip into `World of Warcraft\_forever_\Interface\AddOns\` (use whatever folder your Forever client lives in). You should end up with `AddOns\AuctionatorPriceHistory\AuctionatorPriceHistory.toc`.
 2. Auctionator must be installed and enabled.
@@ -18,6 +16,9 @@ IMPORTANT: If it wasn't obvious, this is an AI slop-on. And, I think you should 
 - Key Bindings > AddOns > "Show price history (hovered item)".
 - `/aph auto`, `/aph follow`, `/aph dock`: toggle auto-open, follow and docking. `/aph reset` re-centers the window.
 - `/aph tooltip` turns the tooltip lines on or off. **Options** (footer button, `/aph options`, or *Settings → AddOns*) also lets you show them only while holding Shift.
+- **Chart appearance** (Options → right column, or *Settings → AddOns*): pick a preset (**Game** or **Scientific**, a dark take on R/ggplot2's theme_bw) or set each part yourself: background shade, gridlines, colours (Classic, Okabe-Ito, Viridis), line width, data-point markers, forecast range as shading or lines, legend, chart font (bundled Liberation Sans), panel border, tick marks, shading under the price line, and axis titles with a caption.
+- **Profit tab:** two views, for 7 / 30 / 90 days or all time. **Overview** has your totals (spent, sales, AH cut, deposits paid and refunded, lost deposits, profit), a cumulative-profit chart and a table of every item you've traded. **This item** shows one item's averages, margin, units on hand and value, plus every individual trade. Click a row in the Overview table to open that item; "< Overview" takes you back. Purchases are recorded when you buy, deposits when an auction is created, and sales when you collect the gold from your mailbox. Old entries are folded into per-item totals so the saved file stays small.
+- **Live prices:** clicking an item at the auction house records the lowest current listing from the search results. The chart shows it as a "live" point and the stats and Profit tab use it for 30 minutes. Live prices are kept for this session only and never saved.
 - **Your purchases:** every auction house buyout you make (commodities and single auctions) is recorded with its date, price each and quantity, and shown on the chart as a cyan marker with a line at the last price you paid. The stats panel and tooltips show your last buy and how today's price compares. Purchases are only recorded from when this version is installed; the game has no record of older ones. `/aph buys` shows the count, `/aph buys clear` deletes them.
 - **Launcher:** the addon shows up with its own icon in the AddOns list and in the minimap add-on menu (the compartment button). On clients without that menu a minimap button appears instead; `/aph minimap` toggles it either way, and you can drag it around the minimap.
 - **Efficiency (1.4.0):** item tooltips use a tiny per-item summary instead of the full history (memory stays bounded however many items you hover), bursts of auction house search events are merged into one update, and everything derived from a price history is computed once and reused across redraws and tabs.
@@ -37,3 +38,6 @@ IMPORTANT: If it wasn't obvious, this is an AI slop-on. And, I think you should 
 - **Volatility**: standard deviation divided by mean within the range.
 
 You only get history for days you (or Auctionator) actually scanned. Auctionator also prunes old history, and the number of days it keeps can be changed in its settings.
+
+## Credits
+Liberation Sans font: copyright (c) 2010 Google Corporation and (c) 2012 Red Hat, Inc., under the SIL Open Font License 1.1 (see Media/LiberationSans-LICENSE.txt).

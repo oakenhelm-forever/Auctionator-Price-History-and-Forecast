@@ -126,23 +126,34 @@ local function Lookup(t, day)
   return t[day] or t[tostring(day)]
 end
 
+-- Reads Auctionator's saved table using its own keys (no temporary key strings or day sets)
 local function HistoryFromRaw(entry)
   local out = {}
   if type(entry) ~= "table" then return out end
-  local days = {}
-  for _, field in ipairs({ "h", "l" }) do
-    if type(entry[field]) == "table" then
-      for k in pairs(entry[field]) do
-        local d = tonumber(k)
-        if d then days[d] = true end
+  local h, l, a = entry.h, entry.l, entry.a
+  if type(h) ~= "table" then h = nil end
+  if type(l) ~= "table" then l = nil end
+  if type(a) ~= "table" then a = nil end
+  local n = 0
+  if h then
+    for k, hv in pairs(h) do
+      local day, high = tonumber(k), tonumber(hv)
+      local low = (l and tonumber(l[k])) or high
+      if day and low and low > 0 then
+        n = n + 1
+        out[n] = { day = day, low = low, high = high or low, available = a and tonumber(a[k]) }
       end
     end
   end
-  for day in pairs(days) do
-    local high = tonumber(Lookup(entry.h, day))
-    local low = tonumber(Lookup(entry.l, day)) or high
-    if low and low > 0 then
-      out[#out + 1] = { day = day, low = low, high = high or low, available = tonumber(Lookup(entry.a, day)) }
+  if l then
+    for k, lv in pairs(l) do
+      if not (h and h[k]) then
+        local day, low = tonumber(k), tonumber(lv)
+        if day and low and low > 0 then
+          n = n + 1
+          out[n] = { day = day, low = low, high = low, available = a and tonumber(a[k]) }
+        end
+      end
     end
   end
   return SortByDay(out)
@@ -258,7 +269,7 @@ end
 -- must be close to free.
 ---------------------------------------------------------------------------
 local scratchDay, scratchLow = {}, {}
-local summaryCache, summaryN, SUMMARY_MAX = {}, 0, 250
+local summaryCache, summaryN, SUMMARY_MAX = {}, 0, 100
 local linkKey, linkKeyN = {}, 0
 
 local function SummaryFromArrays(n, today)
@@ -886,6 +897,33 @@ end
 ---------------------------------------------------------------------------
 -- Where the current price sits in its history
 ---------------------------------------------------------------------------
+function ns.Signal(vs30, percentile, n)
+  if not (vs30 and percentile and n and n >= 5) then return nil end
+  if vs30 <= -0.10 and percentile <= 0.30 then return "Cheap: good time to buy", "ff40ff40" end
+  if vs30 >= 0.10 and percentile >= 0.70 then return "Pricey: good time to sell", "ffff9933" end
+  return "Around normal", "ffcccccc"
+end
+
+-- Where an arbitrary price (e.g. the live AH price) sits against the recorded history.
+-- Returns share of recorded days cheaper than it, change vs 30-day average, signal text and colour.
+function ns.PriceStanding(ins, price)
+  if not ins or not price then return nil end
+  if price == ins.current then return ins.percentile, ins.vs30, ins.signal, ins.signalColor end
+  local lows, n = ins.sorted, ins.n
+  -- binary search: number of days strictly cheaper, and how many equal
+  local lo, hi = 1, n + 1
+  while lo < hi do
+    local mid = math.floor((lo + hi) / 2)
+    if lows[mid] < price then lo = mid + 1 else hi = mid end
+  end
+  local below, j = lo - 1, lo
+  while j <= n and lows[j] == price do j = j + 1 end
+  local pct = (below + 0.5 * (j - lo)) / n
+  local vs30 = ins.avg30 and (price - ins.avg30) / ins.avg30
+  local sig, col = ns.Signal(vs30, pct, n)
+  return pct, vs30, sig, col
+end
+
 local function InsightsRaw(hist)
   local n = #hist
   if n == 0 then return nil end
@@ -909,15 +947,8 @@ local function InsightsRaw(hist)
   ins.avg30 = MeanRange(hist, today - 30, today)
   if ins.avg30 then ins.vs30 = (ins.current - ins.avg30) / ins.avg30 end
 
-  if ins.vs30 and ins.percentile and n >= 5 then
-    if ins.vs30 <= -0.10 and ins.percentile <= 0.30 then
-      ins.signal, ins.signalColor = "Cheap: good time to buy", "ff40ff40"
-    elseif ins.vs30 >= 0.10 and ins.percentile >= 0.70 then
-      ins.signal, ins.signalColor = "Pricey: good time to sell", "ffff9933"
-    else
-      ins.signal, ins.signalColor = "Around normal", "ffcccccc"
-    end
-  end
+  ins.sorted, ins.n = lows, n
+  ins.signal, ins.signalColor = ns.Signal(ins.vs30, ins.percentile, n)
 
   local function AvailMean(fromExcl, toIncl)
     local s, c = 0, 0

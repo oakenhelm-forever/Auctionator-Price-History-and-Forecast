@@ -8,6 +8,10 @@ local DEFAULTS = {
   window = 30, tooltip = true, autoOpen = true, follow = true, dock = true, tab = 1,
   model = "linear", ma = { [7] = true, [14] = false, [30] = true, [90] = false },
   showPurchases = true, tooltipShift = false, tooltipBuys = true, purchases = {},
+  trackerPeriod = 30, trackerView = "overview", ledger = {},
+  style = { preset = "game", panel = "black", grid = "major", border = false, ticks = true, fill = true,
+            points = "none", width = "normal", palette = "classic", font = "game", titles = false,
+            legend = "off", band = "shaded" },
 }
 local db
 
@@ -46,6 +50,39 @@ local MA_COL = {
   [90] = { 1.00, 0.48, 0.62, 0.95 },
 }
 
+---------------------------------------------------------------------------
+-- Chart appearance: presets, palettes, panel shades, fonts
+---------------------------------------------------------------------------
+local MEDIA = "Interface\\AddOns\\AuctionatorPriceHistory\\Media\\"
+local STYLE_PRESETS = {
+  game = { panel = "black", grid = "major", border = false, ticks = true, fill = true, points = "none",
+           width = "normal", palette = "classic", font = "game", titles = false, legend = "off", band = "shaded" },
+  -- dark take on R/ggplot2 theme_bw(): panel border, fine grid, point markers, Okabe-Ito colours,
+  -- clean sans-serif type, axis titles, caption and an in-panel legend
+  scientific = { panel = "charcoal", grid = "fine", border = true, ticks = true, fill = false, points = "circle",
+                 width = "thin", palette = "okabe", font = "clean", titles = true, legend = "left", band = "shaded" },
+}
+local PALETTES = {
+  classic = { price = { 1.00, 0.80, 0.20 }, forecast = { 0.35, 0.90, 0.55 }, band = { 0.35, 0.90, 0.55 }, bandA = 0.14,
+              buy = { 0.20, 0.90, 1.00 }, week = { 1.00, 0.45, 0.25 },
+              ma = { [7] = { 0.36, 0.66, 1.00 }, [14] = { 0.74, 0.54, 1.00 }, [30] = { 0.27, 0.84, 0.80 }, [90] = { 1.00, 0.48, 0.62 } } },
+  -- Okabe & Ito colour-blind-safe set (the price series is near-white, as a main series is on a dark panel)
+  okabe = { price = { 0.94, 0.94, 0.94 }, forecast = { 0.84, 0.37, 0.00 }, band = { 0.72, 0.72, 0.75 }, bandA = 0.20,
+            buy = { 0.94, 0.89, 0.26 }, week = { 0.94, 0.94, 0.94 },
+            ma = { [7] = { 0.34, 0.71, 0.91 }, [14] = { 0.90, 0.62, 0.00 }, [30] = { 0.00, 0.62, 0.45 }, [90] = { 0.80, 0.47, 0.65 } } },
+  -- viridis steps for the averages, plasma accents for forecast and purchases
+  viridis = { price = { 0.94, 0.94, 0.94 }, forecast = { 0.80, 0.28, 0.47 }, band = { 0.72, 0.72, 0.75 }, bandA = 0.20,
+              buy = { 0.97, 0.58, 0.25 }, week = { 0.94, 0.94, 0.94 },
+              ma = { [7] = { 0.28, 0.40, 0.75 }, [14] = { 0.13, 0.57, 0.55 }, [30] = { 0.37, 0.79, 0.38 }, [90] = { 0.99, 0.91, 0.15 } } },
+}
+local PANELS = {
+  black    = { 0.035, 0.035, 0.045, 0.92 },
+  dark     = { 0.075, 0.080, 0.095, 0.95 },
+  charcoal = { 0.140, 0.145, 0.160, 0.97 },
+}
+local LINE_WIDTH = { thin = 1.25, normal = 2, thick = 3 }
+local MARK_TEX = { circle = MEDIA .. "Circle", ring = MEDIA .. "Ring", triangle = MEDIA .. "Triangle" }
+
 local state = { link = nil, hist = {}, key = nil, extraKeys = nil, dailyOffset = 0 }
 local frame, pages, plot
 local statRows, insightRows
@@ -53,14 +90,15 @@ local weekUI, dailyUI
 local chart = {}
 local points, pointN = {}, 0 -- hover targets, tables reused between redraws
 
-local function AddPoint(x, y, kind, entry, day, mid, lo, hi)
+local function AddPoint(x, y, kind, entry, day, mid, lo, hi, idx)
   pointN = pointN + 1
   local p = points[pointN]
   if not p then p = {}; points[pointN] = p end
-  p.x, p.y, p.kind, p.entry, p.day, p.mid, p.lo, p.hi = x, y, kind, entry, day, mid, lo, hi
+  p.x, p.y, p.kind, p.entry, p.day, p.mid, p.lo, p.hi, p.idx = x, y, kind, entry, day, mid, lo, hi, idx
 end
 local dockedToAH = false
 local UpdateLaunchers -- defined near the end
+local SetItem, SelectTab -- defined further down, used by earlier closures
 
 local function Report(err)
   print("|cffff5050Price History error:|r " .. tostring(err))
@@ -91,6 +129,107 @@ end
 
 local function BuyDay(b) return (b.t - ns.ScanDay0()) / ns.DAY end
 
+---------------------------------------------------------------------------
+-- Live prices: the lowest listing seen in AH search results this session.
+-- Session-only (never saved), capped, a few numbers per item.
+---------------------------------------------------------------------------
+local live, liveN, LIVE_MAX, LIVE_FRESH = {}, 0, 150, 30 * 60
+
+local function SetLive(itemID, price)
+  if not itemID or not price or price <= 0 then return false end
+  local e = live[itemID]
+  if not e then
+    liveN = liveN + 1
+    if liveN > LIVE_MAX then wipe(live); liveN = 1 end
+    e = {}
+    live[itemID] = e
+  end
+  local changed = e.p ~= price
+  e.p, e.t = price, time()
+  return changed
+end
+
+-- price, age in seconds (only if seen in the last 30 minutes)
+local function LivePrice(itemID)
+  local e = itemID and live[itemID]
+  if e and time() - e.t <= LIVE_FRESH then return e.p, time() - e.t end
+end
+
+local function AgeText(sec)
+  if sec < 60 then return "just now" end
+  if sec < 3600 then return math.floor(sec / 60) .. "m ago" end
+  return math.floor(sec / 3600) .. "h ago"
+end
+
+---------------------------------------------------------------------------
+-- Ledger: your purchases, sales and listing deposits (saved, compact rows).
+--   buys  {time, itemID, quantity, totalPaid}
+--   sales {time, itemID, quantity, gross, ahCut, depositRefunded}
+--   posts {time, itemID, quantity, depositPaid}
+-- Old rows are folded into per-item totals so the file stays small.
+---------------------------------------------------------------------------
+local LEDGER_KEEP, LEDGER_FOLD = 2000, 400
+ns.ledgerVersion = 0
+
+local function Ledger()
+  local L = db.ledger
+  L.buys, L.sales, L.posts = L.buys or {}, L.sales or {}, L.posts or {}
+  L.names, L.archive = L.names or {}, L.archive or {}
+  if not L.migrated then
+    -- seed with purchases recorded before the ledger existed
+    local rows = {}
+    for key, list in pairs(db.purchases or {}) do
+      for _, b in ipairs(list) do rows[#rows + 1] = { b.t, tonumber(key), b.q or 1, (b.u or 0) * (b.q or 1) } end
+    end
+    table.sort(rows, function(a, b) return a[1] < b[1] end)
+    for _, r in ipairs(rows) do L.buys[#L.buys + 1] = r end
+    L.migrated = true
+  end
+  return L
+end
+
+local ARCH_FIELD = { buys = { 3, "qb", 4, "spent" }, sales = { 3, "qs", 4, "gross", 5, "cut", 6, "refund" }, posts = { 4, "depPaid" } }
+
+local function LedgerAdd(listName, row, name)
+  local L = Ledger()
+  local list = L[listName]
+  list[#list + 1] = row
+  if name and row[2] then L.names[row[2]] = name end
+  if #list > LEDGER_KEEP then
+    -- fold the oldest rows into per-item archive totals (still counted under "All")
+    local f = ARCH_FIELD[listName]
+    for i = 1, LEDGER_FOLD do
+      local r = list[i]
+      local a = L.archive[r[2]]
+      if not a then a = {}; L.archive[r[2]] = a end
+      for j = 1, #f, 2 do a[f[j + 1]] = (a[f[j + 1]] or 0) + (r[f[j]] or 0) end
+      L.archivedBefore = math.max(L.archivedBefore or 0, r[1])
+    end
+    local n = #list
+    for i = 1, n - LEDGER_FOLD do list[i] = list[i + LEDGER_FOLD] end
+    for i = n - LEDGER_FOLD + 1, n do list[i] = nil end
+  end
+  ns.ledgerVersion = ns.ledgerVersion + 1
+end
+
+local cleanFont
+local function CleanFont()
+  if cleanFont == nil then
+    cleanFont = false
+    if CreateFont then
+      local f = CreateFont("AuctionatorPriceHistoryCleanFont")
+      local ok, res = pcall(f.SetFont, f, MEDIA .. "LiberationSans-Regular.ttf", 10, "")
+      if ok and res ~= false then cleanFont = f end
+    end
+  end
+  return cleanFont or nil
+end
+
+local function SetRGB(dst, src, a)
+  dst[1], dst[2], dst[3] = src[1], src[2], src[3]
+  if a then dst[4] = a end
+end
+
 local function TrendColor(label)
   if not label then return "|cffcccccc" end
   if label:find("Rising") then return "|cff40ff40" end
@@ -101,8 +240,8 @@ end
 ---------------------------------------------------------------------------
 -- Chart primitives (pooled, parented to the plot)
 ---------------------------------------------------------------------------
-local pools = { line = {}, tex = {}, grad = {}, fs = {} }
-local used = { line = 0, tex = 0, grad = 0, fs = 0 }
+local pools = { line = {}, tex = {}, grad = {}, fs = {}, mark = {} }
+local used = { line = 0, tex = 0, grad = 0, fs = 0, mark = 0 }
 
 local function ReleaseAll()
   for kind, list in pairs(pools) do
@@ -173,9 +312,20 @@ local function GradRect(x, y, w, h, c, a)
   end
 end
 
+local function Mark(x, y, size, c, shape, sub)
+  local t = Acquire("mark")
+  t:SetDrawLayer("OVERLAY", sub or 1)
+  t:SetTexture(MARK_TEX[shape] or MARK_TEX.circle)
+  t:SetVertexColor(c[1], c[2], c[3], 1)
+  t:ClearAllPoints()
+  t:SetPoint("CENTER", plot, "BOTTOMLEFT", x, y)
+  t:SetSize(size, size)
+end
+
 local function Label(text, point, relPoint, x, y, r, g, b, font)
   local fs = Acquire("fs")
-  fs:SetFontObject(font or FONT_SMALL)
+  if fs.rotated then fs:SetRotation(0); fs.rotated = nil end
+  fs:SetFontObject(font or chart.font or FONT_SMALL)
   fs:SetDrawLayer("OVERLAY", 7)
   fs:ClearAllPoints()
   fs:SetPoint(point, plot, relPoint, x, y)
@@ -248,11 +398,15 @@ local function FlatButton(parent, text, w, swatch)
       local c = self.color or { 1, 0.80, 0.20 }
       self.bg:SetColorTexture(c[1], c[2], c[3], 0.22)
       self.label:SetTextColor(1, 1, 1)
-      if self.swatch then self.swatch:SetAlpha(1) end
+      if self.swatch then self.swatch:SetColorTexture(c[1], c[2], c[3], 1); self.swatch:SetAlpha(1) end
     else
       self.bg:SetColorTexture(1, 1, 1, 0.05)
       self.label:SetTextColor(0.55, 0.57, 0.62)
-      if self.swatch then self.swatch:SetAlpha(0.35) end
+      if self.swatch then
+        local c = self.color
+        self.swatch:SetColorTexture(c[1], c[2], c[3], 1)
+        self.swatch:SetAlpha(0.35)
+      end
     end
   end
   b:SetScript("OnEnter", function(self)
@@ -273,7 +427,7 @@ end
 -- Tab 1: chart + stats
 ---------------------------------------------------------------------------
 local STAT_DEFS = {
-  { "current",   "Current (latest scan)" },
+  { "current",   "Current price" },
   { "lastSeen",  "Last scanned" },
   { "weekAgo",   "Price 7 days ago" },
   { "weekChg",   "Change vs 7 days ago" },
@@ -297,7 +451,10 @@ local function RangeName(w) return w == 0 and "All" or (w .. "D") end
 
 local function UpdateStats(s, ins, winAvg)
   local v = {}
-  v.current = ns.Money(s.current)
+  local liveP, liveAge = LivePrice(ns.ItemIDFromLink(state.link or ""))
+  local cur = liveP or s.current
+  v.current = liveP and (ns.Money(liveP) .. " |cff40ff40live " .. AgeText(liveAge) .. "|r")
+    or (ns.Money(s.current) .. " |cff808080scan|r")
   if s.daysSinceSeen <= 0 then v.lastSeen = "today"
   elseif s.daysSinceSeen == 1 then v.lastSeen = "yesterday"
   else v.lastSeen = "|cffff9933" .. s.daysSinceSeen .. " days ago|r" end
@@ -305,20 +462,21 @@ local function UpdateStats(s, ins, winAvg)
     local d = s.today - s.weekAgoDay
     v.weekAgo = ns.Money(s.weekAgo) .. (d > 7 and ("|cff808080 (" .. d .. "d)|r") or "")
   end
-  v.weekChg = s.weekChange and ns.Pct(s.weekChange)
+  v.weekChg = s.weekAgo and ns.Pct((cur - s.weekAgo) / s.weekAgo)
   v.avgWin = winAvg and (ns.Money(winAvg) .. " |cff808080" .. RangeName(db.window) .. "|r")
   v.avg7 = s.avg7 and ns.Money(s.avg7)
   v.avgChg = s.avgWeekChange and ns.Pct(s.avgWeekChange)
   if ins then
-    v.vs30 = ins.vs30 and ns.Pct(ins.vs30, true)
-    v.signal = ins.signal and ("|c" .. ins.signalColor .. ins.signal .. "|r")
+    local _, vs30, sig, sigCol = ns.PriceStanding(ins, cur)
+    v.vs30 = vs30 and ns.Pct(vs30, true)
+    v.signal = sig and ("|c" .. sigCol .. sig .. (liveP and " |cff40ff40(live)|r" or "") .. "|r")
   end
   local buys = GetBuys(state.link)
   if buys then
     local b = buys[#buys]
     v.buy = ns.MoneyTag(b.u) .. (b.q and b.q > 1 and (" x" .. b.q) or "") ..
       " |cff808080" .. date("%b %d", b.t) .. "|r"
-    v.buyVs = ns.Pct((s.current - b.u) / b.u)
+    v.buyVs = ns.Pct((cur - b.u) / b.u)
   end
   v.range = ns.Money(s.low) .. " / " .. ns.Money(s.high)
   if s.volatility then
@@ -364,7 +522,37 @@ local function HideCrosshair()
   chart.yTag:Hide(); chart.xTag:Hide()
 end
 
+local function ApplyStyle()
+  local st = db.style
+  local P = PALETTES[st.palette] or PALETTES.classic
+  SetRGB(COL.price, P.price, 1)
+  SetRGB(COL.area, P.price)
+  SetRGB(COL.forecast, P.forecast, 1)
+  SetRGB(COL.band, P.band, P.bandA)
+  SetRGB(COL.buy, P.buy, 1)
+  SetRGB(COL.buyLine, P.buy, 0.45)
+  SetRGB(COL.week, P.week, 1)
+  for span, c in pairs(P.ma) do SetRGB(MA_COL[span], c, 0.95) end
+  local panel = PANELS[st.panel] or PANELS.black
+  SetRGB(COL.plotBg, panel, panel[4])
+  if chart.bg then chart.bg:SetColorTexture(COL.plotBg[1], COL.plotBg[2], COL.plotBg[3], COL.plotBg[4]) end
+  if chart.border then
+    if st.border then chart.border:SetColorTexture(0.70, 0.71, 0.76, 0.85)
+    else chart.border:SetColorTexture(COL.border[1], COL.border[2], COL.border[3], COL.border[4]) end
+  end
+  chart.font = (st.font == "clean" and CleanFont()) or FONT_SMALL
+  if chart.yTag then
+    chart.yTag.text:SetFontObject(chart.font)
+    chart.xTag.text:SetFontObject(chart.font)
+  end
+  if chart.refreshToolbar then chart.refreshToolbar() end
+end
+ns.ApplyStyle = function() if db then ApplyStyle() end end
+
 local function RedrawChart()
+  ApplyStyle()
+  local st = db.style
+  local LW = LINE_WIDTH[st.width] or 2
   ReleaseAll()
   pointN = 0
   HideCrosshair()
@@ -373,7 +561,17 @@ local function RedrawChart()
   local hist = state.hist
   local s = ns.Analyze(hist, db.window, db.model)
   local today = s.today
-  local visible = s.windowFallback and hist or ns.WindowEntries(hist, db.window, today)
+  -- the visible range is the tail of the history: index it instead of copying entries
+  local sIdx = 1
+  if not s.windowFallback and db.window and db.window > 0 then
+    sIdx = #hist + 1
+    while sIdx > 1 and hist[sIdx - 1].day > today - db.window do sIdx = sIdx - 1 end
+    if sIdx > #hist then sIdx = 1 end
+  end
+  local visible = chart.visible or {}
+  chart.visible = visible
+  for j = 1, #hist - sIdx + 1 do visible[j] = hist[sIdx + j - 1] end
+  for j = #hist - sIdx + 2, #visible do visible[j] = nil end
 
   local winSum = 0
   for _, e in ipairs(visible) do winSum = winSum + e.low end
@@ -386,7 +584,7 @@ local function RedrawChart()
   for _, span in ipairs(MA_SPANS) do
     if db.ma[span] then
       maLines[#maLines + 1] = span
-      maLines[span] = ns.MovingAverageByDay(hist, span)
+      maLines[span] = ns.MovingAverage(hist, span) -- array aligned with the history
     end
   end
   chart.maLines = maLines
@@ -400,17 +598,21 @@ local function RedrawChart()
 
   -- Y range: data + averages, forecast band allowed to stretch it a little
   local dLo, dHi = math.huge, 0
-  for _, e in ipairs(visible) do
+  for j, e in ipairs(visible) do
     dLo, dHi = math.min(dLo, e.low), math.max(dHi, e.low)
     for _, m in ipairs(maLines) do
-      local v = maLines[m][e.day]
+      local v = maLines[m][sIdx + j - 1]
       if v then dLo, dHi = math.min(dLo, v), math.max(dHi, v) end
     end
   end
   local buys = GetBuys(state.link)
   if buys then
-    local u = buys[#buys].u
-    if u >= dLo / 3 and u <= dHi * 3 then dLo, dHi = math.min(dLo, u), math.max(dHi, u) end
+    for i, b in ipairs(buys) do
+      local d = BuyDay(b)
+      if (i == #buys or (d >= xMin and d <= xMax)) and b.u >= dLo / 3 and b.u <= dHi * 3 then
+        dLo, dHi = math.min(dLo, b.u), math.max(dHi, b.u)
+      end
+    end
   end
   local yLo, yHi = dLo, dHi
   if s.model then
@@ -432,18 +634,32 @@ local function RedrawChart()
   chart.X, chart.Y = X, Y
 
   -- grid + axes
+  local gridA = (st.grid == "fine") and 0.10 or 0.06
+  local gridC = { 1, 1, 1, gridA }
+  local axisC = st.border and { 0.70, 0.71, 0.76, 0.85 } or COL.axis
   local v = yLo
   while v <= yHi + step * 0.01 do
     local y = Y(v)
-    if v > yLo then Line(0, y, PLOT_W, y, COL.grid, 1, -4) end
-    Label(ns.MoneyShort(v), "RIGHT", "BOTTOMLEFT", -8, y)
+    if st.grid ~= "none" and v > yLo then Line(0, y, PLOT_W, y, gridC, 1, -4) end
+    if st.grid == "fine" and v + step / 2 < yHi then
+      local ym = Y(v + step / 2)
+      Line(0, ym, PLOT_W, ym, { 1, 1, 1, 0.035 }, 1, -5)
+    end
+    if st.ticks then Line(-4, y, 0, y, axisC, 1, -3) end
+    Label(ns.MoneyShort(v), "RIGHT", "BOTTOMLEFT", st.ticks and -7 or -6, y)
     v = v + step
   end
-  Line(0, 0, PLOT_W, 0, COL.axis, 1, -3)
+  Line(0, 0, PLOT_W, 0, axisC, 1, -3)
+  if st.border then
+    Line(0, 0, 0, PLOT_H, axisC, 1, -3)
+    Line(PLOT_W, 0, PLOT_W, PLOT_H, axisC, 1, -3)
+    Line(0, PLOT_H, PLOT_W, PLOT_H, axisC, 1, -3)
+  end
   local dStep = DayStep(xMax - xMin)
   local firstTick = xMin + ((dStep - ((xMin - xMin % 1) % dStep)) % dStep)
   for d = firstTick, xMax, dStep do
-    Line(X(d), 0, X(d), -4, COL.axis, 1, -3)
+    if st.grid == "fine" then Line(X(d), 0, X(d), PLOT_H, gridC, 1, -4) end
+    if st.ticks then Line(X(d), 0, X(d), -4, axisC, 1, -3) end
     Label(ns.DayLabel(d), "TOP", "BOTTOMLEFT", X(d), -7)
   end
 
@@ -452,7 +668,8 @@ local function RedrawChart()
     local zx = X(lastData)
     Rect(zx, 0, PLOT_W - zx, PLOT_H, COL.fcZone, "BACKGROUND", 0)
     Line(zx, 0, zx, PLOT_H, COL.grid, 1, -4)
-    Label("FORECAST", "TOPLEFT", "TOPLEFT", zx + 5, -5, 0.45, 0.75, 0.55)
+    local topRight = st.legend == "right"
+    Label("FORECAST", topRight and "BOTTOMLEFT" or "TOPLEFT", topRight and "BOTTOMLEFT" or "TOPLEFT", zx + 5, topRight and 5 or -5, COL.forecast[1] * 0.85, COL.forecast[2] * 0.85, COL.forecast[3] * 0.85)
   end
 
   -- range-average reference line
@@ -460,7 +677,7 @@ local function RedrawChart()
   Dashed(0, ay, X(lastData), ay, COL.avgLine, 1, -2, 4, 4)
 
   -- area under the price line
-  if #visible > 1 then
+  if st.fill and #visible > 1 then
     local seg = 1
     local xStart, xEnd = math.floor(X(visible[1].day)), math.floor(X(visible[#visible].day))
     for px = xStart, xEnd - 1, 3 do
@@ -487,7 +704,14 @@ local function RedrawChart()
       los[d], his[d] = lo, hi
     end
     local dayW = PLOT_W / (xMax - xMin)
-    for px = math.floor(X(lastData)), math.floor(X(s.forecastDay)) - 1, 3 do
+    if st.band == "lines" then
+      local bc = { COL.band[1], COL.band[2], COL.band[3], 0.85 }
+      for d = lastData, s.forecastDay - 1 do
+        Dashed(X(d), Y(los[d]), X(d + 1), Y(los[d + 1]), bc, 1, 1, 3, 2)
+        Dashed(X(d), Y(his[d]), X(d + 1), Y(his[d + 1]), bc, 1, 1, 3, 2)
+      end
+    end
+    for px = math.floor(X(lastData)), (st.band == "lines") and -1 or (math.floor(X(s.forecastDay)) - 1), 3 do
       local fd = xMin + (px + 1.5) / dayW
       local d0 = math.max(lastData, math.min(s.forecastDay - 1, math.floor(fd)))
       local t = math.max(0, math.min(1, fd - d0))
@@ -499,7 +723,7 @@ local function RedrawChart()
     for d = lastData, s.forecastDay do
       local m, lo, hi = s.model.Predict(d)
       local x, y = X(d), Y(m)
-      if prevX then Dashed(prevX, prevY, x, y, COL.forecast, 2, 2, 5, 3) end
+      if prevX then Dashed(prevX, prevY, x, y, COL.forecast, LW, 2, 5, 3) end
       if d > lastData then
         AddPoint(x, y, "forecast", nil, d, m, lo, hi)
       end
@@ -510,24 +734,26 @@ local function RedrawChart()
 
   -- moving averages
   for _, span in ipairs(maLines) do
-    local byDay = maLines[span]
+    local arr = maLines[span]
     local px, py
-    for _, e in ipairs(visible) do
-      local val = byDay[e.day]
+    for j, e in ipairs(visible) do
+      local val = arr[sIdx + j - 1]
       if val then
         local x, y = X(e.day), Y(val)
-        if px then Line(px, py, x, y, MA_COL[span], 1.5, 1) end
+        if px then Line(px, py, x, y, MA_COL[span], math.max(1, LW * 0.75), 1) end
         px, py = x, y
       end
     end
   end
 
-  -- price line
+  -- price line (markers only when points are at least 5 px apart, like a readable R plot)
+  local showMarks = st.points ~= "none" and #visible > 0 and (PLOT_W / math.max(#visible, 1)) >= 5
   local px, py
-  for _, e in ipairs(visible) do
+  for j, e in ipairs(visible) do
     local x, y = X(e.day), Y(e.low)
-    if px then Line(px, py, x, y, COL.price, 2, 4) end
-    AddPoint(x, y, "price", e)
+    if px then Line(px, py, x, y, COL.price, LW, 4) end
+    if showMarks then Mark(x, y, LW >= 3 and 7 or 6, COL.price, st.points) end
+    AddPoint(x, y, "price", e, nil, nil, nil, nil, sIdx + j - 1)
     px, py = x, y
   end
   if #visible == 1 then Rect(px - 2, py - 2, 4, 4, COL.price, "OVERLAY", 2) end
@@ -535,8 +761,12 @@ local function RedrawChart()
   -- 7-days-ago marker
   if s.weekAgoDay and s.weekAgoDay >= xMin then
     local x, y = X(s.weekAgoDay), Y(s.weekAgo)
-    Rect(x - 4, y - 4, 8, 8, COL.week, "OVERLAY", 1)
-    Rect(x - 2, y - 2, 4, 4, COL.plotBg, "OVERLAY", 2)
+    if st.points ~= "none" then
+      Mark(x, y, 12, COL.week, "ring", 2)
+    else
+      Rect(x - 4, y - 4, 8, 8, COL.week, "OVERLAY", 1)
+      Rect(x - 2, y - 2, 4, 4, COL.plotBg, "OVERLAY", 2)
+    end
     Label("7d ago", "BOTTOM", "BOTTOMLEFT", x, y + 8, COL.week[1], COL.week[2], COL.week[3])
   end
 
@@ -546,9 +776,14 @@ local function RedrawChart()
       local d = BuyDay(b)
       if d >= xMin and d <= xMax then
         local x, y = X(d), Y(b.u)
-        Rect(x - 5, y - 5, 10, 10, { 0.02, 0.02, 0.03, 0.9 }, "OVERLAY", 3)
-        Rect(x - 4, y - 4, 8, 8, COL.buy, "OVERLAY", 4)
-        Rect(x - 1.5, y - 1.5, 3, 3, { 0.02, 0.02, 0.03, 1 }, "OVERLAY", 5)
+        if st.points ~= "none" then
+          Mark(x, y + 0.5, 13, COL.plotBg, "triangle", 3)
+          Mark(x, y + 0.5, 10, COL.buy, "triangle", 4)
+        else
+          Rect(x - 5, y - 5, 10, 10, { 0.02, 0.02, 0.03, 0.9 }, "OVERLAY", 3)
+          Rect(x - 4, y - 4, 8, 8, COL.buy, "OVERLAY", 4)
+          Rect(x - 1.5, y - 1.5, 3, 3, { 0.02, 0.02, 0.03, 1 }, "OVERLAY", 5)
+        end
         AddPoint(x, y, "buy", b, d, b.u)
       end
     end
@@ -561,21 +796,94 @@ local function RedrawChart()
   end
 
   -- last price: marker, guide to the edge, value tag
-  Rect(px - 4, py - 4, 8, 8, COL.price, "OVERLAY", 1)
-  Rect(px - 2, py - 2, 4, 4, COL.plotBg, "OVERLAY", 2)
+  if st.points ~= "none" then
+    Mark(px, py, 12, COL.price, "ring", 2)
+  else
+    Rect(px - 4, py - 4, 8, 8, COL.price, "OVERLAY", 1)
+    Rect(px - 2, py - 2, 4, 4, COL.plotBg, "OVERLAY", 2)
+  end
   if px < PLOT_W - 2 then
     Dashed(px + 5, py, PLOT_W, py, { COL.price[1], COL.price[2], COL.price[3], 0.30 }, 1, -1, 2, 3)
   end
-  Tag(ns.MoneyTag(s.current), "LEFT", PLOT_W + 2, py, COL.price)
+  local liveP = LivePrice(ns.ItemIDFromLink(state.link or ""))
+  if liveP then
+    local lx, ly = X(today), Y(liveP)
+    Dashed(px, py, lx, ly, COL.price, 1, 3, 2, 2)
+    Mark(lx, ly, 13, COL.price, "ring", 3)
+    Mark(lx, ly, 5, COL.price, "circle", 4)
+    Label("live", "BOTTOM", "BOTTOMLEFT", lx, ly + 8, COL.price[1], COL.price[2], COL.price[3])
+    AddPoint(lx, ly, "live", nil, today, liveP)
+    py = ly
+  end
+  Tag(ns.MoneyTag(liveP or s.current), "LEFT", PLOT_W + 2, py, COL.price)
   -- range-average tag on the same axis, nudged clear of the price tag
   local tagY = ay
   if math.abs(tagY - py) < 16 then tagY = (ay >= py) and py + 16 or py - 16 end
   tagY = math.max(7, math.min(PLOT_H - 7, tagY))
   Tag("avg " .. ns.MoneyTag(winAvg), "LEFT", PLOT_W + 2, tagY, { 0.80, 0.82, 0.88, 1 })
 
-  -- model note
+  -- model note / axis titles / caption
   chart.modelName = s.model and s.model.name
-  chart.noteFS:SetText(chart.modelNote and ("|cffff9933*|r " .. chart.modelNote) or "")
+  if st.titles then
+    chart.noteFS:SetText("")
+    local yt = Label("Lowest buyout (gold)", "CENTER", "BOTTOMLEFT", -54, PLOT_H / 2, 0.80, 0.82, 0.88)
+    local rotated = yt.SetRotation and pcall(yt.SetRotation, yt, math.pi / 2)
+    if rotated then yt.rotated = true else yt:Hide() end
+    Label("Date", "TOP", "BOTTOMLEFT", PLOT_W / 2, -21, 0.80, 0.82, 0.88)
+    local parts = { "n = " .. #visible .. " days" }
+    if not rotated then parts[#parts + 1] = "y: lowest buyout (gold)" end
+    if s.model then
+      parts[#parts + 1] = (s.model.kind == "arima" and s.model.name or "linear trend on log price")
+      parts[#parts + 1] = (st.band == "lines" and "dotted" or "shaded") .. " band = 95% prediction interval"
+    end
+    if chart.modelNote then parts[#parts + 1] = "* " .. chart.modelNote end
+    Label(table.concat(parts, "  \194\183  "), "TOPLEFT", "BOTTOMLEFT", -50, -36, 0.55, 0.57, 0.62)
+  else
+    chart.noteFS:SetText(chart.modelNote and ("|cffff9933*|r " .. chart.modelNote) or "")
+  end
+
+  if st.legend ~= "off" then
+    local entries = { { "Lowest buyout", "line", COL.price, st.points ~= "none" and st.points } }
+    for _, span in ipairs(maLines) do entries[#entries + 1] = { span .. "-day average", "line", MA_COL[span] } end
+    if s.fit then entries[#entries + 1] = { "Trend (log-linear)", "dash", COL.trend } end
+    if s.model then
+      entries[#entries + 1] = { "Forecast (" .. s.model.short .. ")", "dash", COL.forecast }
+      entries[#entries + 1] = { "95% prediction interval", st.band == "lines" and "dash" or "box",
+        st.band == "lines" and { COL.band[1], COL.band[2], COL.band[3], 0.85 } or COL.band }
+    end
+    if buys then entries[#entries + 1] = { "Your purchases", "buy", COL.buy } end
+    local rowH, labels, wMax = 12, {}, 0
+    for i, e in ipairs(entries) do
+      local fs = Label(e[1], "LEFT", "BOTTOMLEFT", 0, 0, 0.85, 0.86, 0.90)
+      labels[i] = fs
+      wMax = math.max(wMax, fs:GetStringWidth() or 60)
+    end
+    local w, h = wMax + 34, #entries * rowH + 8
+    local x0 = (st.legend == "right") and (PLOT_W - w - 5) or 5
+    local top = PLOT_H - 5
+    Rect(x0, top - h, w, h, { COL.plotBg[1], COL.plotBg[2], COL.plotBg[3], 0.92 }, "OVERLAY", 5)
+    local edge = { 1, 1, 1, 0.18 }
+    Rect(x0, top - 1, w, 1, edge, "OVERLAY", 6); Rect(x0, top - h, w, 1, edge, "OVERLAY", 6)
+    Rect(x0, top - h, 1, h, edge, "OVERLAY", 6); Rect(x0 + w - 1, top - h, 1, h, edge, "OVERLAY", 6)
+    for i, e in ipairs(entries) do
+      local cy = top - 4 - (i - 0.5) * rowH
+      local sx = x0 + 6
+      if e[2] == "line" then
+        Line(sx, cy, sx + 18, cy, e[3], math.max(1, LW * 0.85), 6, "OVERLAY")
+        if e[4] then Mark(sx + 9, cy, 6, e[3], e[4], 7) end
+      elseif e[2] == "dash" then
+        Line(sx, cy, sx + 7, cy, e[3], 1.5, 6, "OVERLAY")
+        Line(sx + 11, cy, sx + 18, cy, e[3], 1.5, 6, "OVERLAY")
+      elseif e[2] == "box" then
+        Rect(sx, cy - 4, 18, 8, { e[3][1], e[3][2], e[3][3], 0.45 }, "OVERLAY", 6)
+      else
+        if st.points ~= "none" then Mark(sx + 9, cy, 9, e[3], "triangle", 7)
+        else Rect(sx + 5, cy - 4, 8, 8, e[3], "OVERLAY", 6) end
+      end
+      labels[i]:ClearAllPoints()
+      labels[i]:SetPoint("LEFT", plot, "BOTTOMLEFT", sx + 24, cy)
+    end
+  end
 end
 
 local function OnPlotUpdate(self)
@@ -594,7 +902,7 @@ local function OnPlotUpdate(self)
   if not best or best == self.hovered then return end
   self.hovered = best
 
-  local c = (best.kind == "price" and COL.price) or (best.kind == "buy" and COL.buy) or COL.forecast
+  local c = ((best.kind == "price" or best.kind == "live") and COL.price) or (best.kind == "buy" and COL.buy) or COL.forecast
   chart.vLine:ClearAllPoints(); chart.vLine:SetPoint("BOTTOM", self, "BOTTOMLEFT", best.x, 0); chart.vLine:Show()
   chart.hLine:ClearAllPoints(); chart.hLine:SetPoint("LEFT", self, "BOTTOMLEFT", 0, best.y); chart.hLine:Show()
   chart.dotRing:ClearAllPoints(); chart.dotRing:SetPoint("CENTER", self, "BOTTOMLEFT", best.x, best.y)
@@ -618,12 +926,18 @@ local function OnPlotUpdate(self)
     if e.high and e.high ~= e.low then GameTooltip:AddDoubleLine("Highest seen", ns.Money(e.high), 0.7, 0.7, 0.7) end
     if e.available then GameTooltip:AddDoubleLine("Listed", tostring(e.available), 0.7, 0.7, 0.7, 1, 1, 1) end
     for _, span in ipairs(chart.maLines or {}) do
-      local v = chart.maLines[span][e.day]
+      local v = best.idx and chart.maLines[span][best.idx]
       if v then
         local mc = MA_COL[span]
         GameTooltip:AddDoubleLine(span .. "-day avg", ns.Money(v), mc[1], mc[2], mc[3])
       end
     end
+  elseif best.kind == "live" then
+    GameTooltip:AddLine("Live auction house price", COL.price[1], COL.price[2], COL.price[3])
+    GameTooltip:AddDoubleLine("Lowest listing", ns.Money(best.mid), 0.8, 0.8, 0.8)
+    local _, age = LivePrice(ns.ItemIDFromLink(state.link or ""))
+    GameTooltip:AddLine("From the search results you viewed " .. AgeText(age or 0) .. ".", 0.6, 0.6, 0.6, true)
+    GameTooltip:AddLine("Auctionator's scan history keeps the lowest price per day.", 0.5, 0.5, 0.5, true)
   elseif best.kind == "buy" then
     local b = best.entry
     GameTooltip:AddLine("You bought", COL.buy[1], COL.buy[2], COL.buy[3])
@@ -665,6 +979,7 @@ local RedrawChartSafe
 local function BuildChartPage(page)
   -- plot with a subtle border
   local border = page:CreateTexture(nil, "BACKGROUND", nil, -7)
+  chart.border = border
   border:SetColorTexture(unpack(COL.border))
   border:SetPoint("TOPLEFT", page, "TOPLEFT", PLOT_X - 1, PLOT_TOP + 1)
   border:SetSize(PLOT_W + 2, PLOT_H + 2)
@@ -673,6 +988,7 @@ local function BuildChartPage(page)
   plot:SetSize(PLOT_W, PLOT_H)
   plot:SetPoint("TOPLEFT", page, "TOPLEFT", PLOT_X, PLOT_TOP)
   local bg = plot:CreateTexture(nil, "BACKGROUND", nil, -8)
+  chart.bg = bg
   bg:SetAllPoints()
   bg:SetColorTexture(unpack(COL.plotBg))
   plot:EnableMouse(true)
@@ -757,6 +1073,7 @@ local function BuildChartPage(page)
     prev = b
   end
   RefreshToolbar()
+  chart.refreshToolbar = RefreshToolbar
 end
 
 function RedrawChartSafe()
@@ -919,8 +1236,11 @@ local function RedrawWeek()
     v.weeks = string.format("%.1f", prof.weeks)
   end
   if ins then
+    local liveP = LivePrice(ns.ItemIDFromLink(state.link or ""))
+    local pct, vs30, sig, sigCol = ns.PriceStanding(ins, liveP or ins.current)
+    ins = setmetatable({ percentile = pct, vs30 = vs30, signal = sig, signalColor = sigCol }, { __index = ins })
     if ins.percentile then
-      v.pctile = string.format("%.0f%% of days", (1 - ins.percentile) * 100)
+      v.pctile = string.format("%.0f%% of days", (1 - ins.percentile) * 100) .. (liveP and " |cff40ff40(live)|r" or "")
     end
     v.vs30 = ins.vs30 and ns.Pct(ins.vs30, true)
     v.signal = ins.signal and ("|c" .. ins.signalColor .. ins.signal .. "|r")
@@ -1031,17 +1351,532 @@ function RedrawDaily()
 end
 
 ---------------------------------------------------------------------------
+-- Tab 4: profit tracker (purchases, sales, AH cut, deposits)
+---------------------------------------------------------------------------
+local TRACK_ROWS = 8
+local trackerUI
+local trackerCache = {}
+
+local function SignedMoney(c)
+  if not c then return "|cff808080-|r" end
+  if c < -0.5 then return "|cffff5050-|r" .. ns.Money(-c) end
+  return ns.Money(c)
+end
+
+local function ProfitMoney(c)
+  if c > 0.5 then return "|cff40ff40+|r" .. ns.Money(c) end
+  if c < -0.5 then return "|cffff5050-" .. "|r" .. ns.Money(-c) end
+  return ns.Money(0)
+end
+
+local function ItemLabel(id)
+  if id == 0 then return "|cff999999Unknown item|r", nil end
+  local name, link = GetItemInfo(id)
+  return link or name or Ledger().names[id] or ("item:" .. id), link or ("item:" .. id)
+end
+
+local function Aggregate(periodDays)
+  local key = ns.ledgerVersion .. ":" .. periodDays .. ":" .. math.floor(time() / 3600)
+  if trackerCache.key == key then return trackerCache.res end
+  local L = Ledger()
+  local since = (periodDays > 0) and (time() - periodDays * 86400) or nil
+  local items = {}
+  local function I(id)
+    local it = items[id]
+    if not it then
+      it = { id = id, spent = 0, qb = 0, gross = 0, cut = 0, refund = 0, qs = 0, depPaid = 0 }
+      items[id] = it
+    end
+    return it
+  end
+  for _, r in ipairs(L.buys) do
+    if not since or r[1] >= since then local it = I(r[2]); it.qb, it.spent = it.qb + r[3], it.spent + r[4] end
+  end
+  for _, r in ipairs(L.sales) do
+    if not since or r[1] >= since then
+      local it = I(r[2])
+      it.qs, it.gross, it.cut, it.refund = it.qs + r[3], it.gross + r[4], it.cut + r[5], it.refund + r[6]
+    end
+  end
+  for _, r in ipairs(L.posts) do
+    if not since or r[1] >= since then local it = I(r[2]); it.depPaid = it.depPaid + r[4] end
+  end
+  if not since then
+    for id, a in pairs(L.archive) do
+      local it = I(id)
+      for k, v in pairs(a) do it[k] = (it[k] or 0) + v end
+    end
+  end
+  local tot = { spent = 0, qb = 0, gross = 0, cut = 0, refund = 0, qs = 0, depPaid = 0 }
+  local list = {}
+  for _, it in pairs(items) do
+    it.net = it.gross - it.cut
+    it.depCost = it.depPaid - it.refund
+    it.profit = it.net - it.spent - it.depCost
+    for k in pairs(tot) do tot[k] = tot[k] + it[k] end
+    list[#list + 1] = it
+  end
+  table.sort(list, function(a, b)
+    if math.abs(a.profit) ~= math.abs(b.profit) then return math.abs(a.profit) > math.abs(b.profit) end
+    return a.id < b.id
+  end)
+  tot.net = tot.gross - tot.cut
+  tot.depCost = tot.depPaid - tot.refund
+  tot.profit = tot.net - tot.spent - tot.depCost
+  -- daily cash flow -> cumulative profit (archived history, if any, is the starting point)
+  local flow, firstDay = {}, nil
+  local function F(t, v)
+    local d = math.floor(t / 86400)
+    flow[d] = (flow[d] or 0) + v
+    if not firstDay or d < firstDay then firstDay = d end
+  end
+  for _, r in ipairs(L.buys) do if not since or r[1] >= since then F(r[1], -r[4]) end end
+  for _, r in ipairs(L.sales) do if not since or r[1] >= since then F(r[1], r[4] - r[5] + r[6]) end end
+  for _, r in ipairs(L.posts) do if not since or r[1] >= since then F(r[1], -r[4]) end end
+  local start = 0
+  if not since then
+    for _, a in pairs(L.archive) do
+      start = start + (a.gross or 0) - (a.cut or 0) + (a.refund or 0) - (a.spent or 0) - (a.depPaid or 0)
+    end
+  end
+  local series
+  if firstDay then
+    local today = math.floor(time() / 86400)
+    if since then firstDay = math.min(firstDay, math.floor(since / 86400)) end
+    series = { first = firstDay, start = start }
+    local run = start
+    for d = firstDay, today do
+      run = run + (flow[d] or 0)
+      series[#series + 1] = run
+    end
+  end
+  trackerCache.key, trackerCache.res = key, { items = items, list = list, tot = tot, series = series }
+  return trackerCache.res
+end
+
+local SUMMARY_DEFS = {
+  { "spent", "Spent on purchases" }, { "gross", "Sales (gross)" }, { "cut", "AH cut" },
+  { "depPaid", "Deposits paid" }, { "refund", "Deposits refunded" }, { "depCost", "Lost deposits" },
+  { "profit", "Profit" }, { "units", "Units bought / sold" },
+}
+local ITEM_DEFS = {
+  { "bought", "Bought" }, { "sold", "Sold (after AH cut)" }, { "margin", "Margin per unit" },
+  { "price", "Current price" }, { "held", "Units on hand (est.)" }, { "value", "Value at current price" },
+  { "profit", "Profit so far" }, { "ifSold", "If you sold the rest now" },
+}
+
+local RedrawTracker
+
+local function TrackerTable(parent, top, cols, rowsN)
+  local x0 = 22
+  local x = x0
+  for _, c in ipairs(cols) do
+    local h = parent:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    h:SetPoint("TOPLEFT", parent, "TOPLEFT", x, top)
+    h:SetWidth(c[2]); h:SetJustifyH(c[3]); h:SetText(c[1])
+    x = x + c[2]
+  end
+  local total = x - x0
+  local rule = parent:CreateTexture(nil, "ARTWORK")
+  rule:SetColorTexture(1, 0.82, 0, 0.35)
+  rule:SetSize(total, 1)
+  rule:SetPoint("TOPLEFT", parent, "TOPLEFT", x0, top - 14)
+  local rows = {}
+  for r = 1, rowsN do
+    local y = top - 18 - (r - 1) * 17
+    local row = CreateFrame("Button", nil, parent)
+    row:SetPoint("TOPLEFT", parent, "TOPLEFT", x0 - 4, y + 2)
+    row:SetSize(total + 8, 17)
+    local hl = row:CreateTexture(nil, "HIGHLIGHT")
+    hl:SetAllPoints()
+    hl:SetColorTexture(1, 1, 1, 0.08)
+    if r % 2 == 0 then
+      local stripe = row:CreateTexture(nil, "BACKGROUND")
+      stripe:SetAllPoints()
+      stripe:SetColorTexture(1, 1, 1, 0.035)
+    end
+    row.cells = {}
+    local cx = 4
+    for ci, c in ipairs(cols) do
+      local fs = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+      fs:SetPoint("LEFT", row, "LEFT", cx, 0)
+      fs:SetWidth(c[2] - (ci == 1 and 6 or 0)); fs:SetJustifyH(c[3])
+      if fs.SetWordWrap then fs:SetWordWrap(false) end
+      row.cells[ci] = fs
+      cx = cx + c[2]
+    end
+    rows[r] = row
+  end
+  local footer = parent:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+  footer:SetPoint("TOPLEFT", parent, "TOPLEFT", x0, top - 18 - rowsN * 17 - 2)
+  footer:SetWidth(total)
+  footer:SetJustifyH("LEFT")
+  return rows, footer, total
+end
+
+local function Panel(parent, defs, x, title, valueX)
+  local rows = {}
+  local head = parent:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+  head:SetPoint("TOPLEFT", parent, "TOPLEFT", x, -94)
+  head:SetText(title)
+  for i, d in ipairs(defs) do
+    local y = -114 - (i - 1) * 16 - ((d[1] == "profit") and 6 or 0)
+    local lbl = parent:CreateFontString(nil, "OVERLAY", d[1] == "profit" and "GameFontNormal" or "GameFontNormalSmall")
+    lbl:SetPoint("TOPLEFT", parent, "TOPLEFT", x, y)
+    lbl:SetText(d[2])
+    local val = parent:CreateFontString(nil, "OVERLAY", d[1] == "profit" and "GameFontHighlight" or "GameFontHighlightSmall")
+    val:SetPoint("TOPRIGHT", parent, "TOPLEFT", valueX, y)
+    val:SetJustifyH("RIGHT")
+    rows[d[1]] = val
+    if d[1] == "profit" then
+      local rule = parent:CreateTexture(nil, "ARTWORK")
+      rule:SetColorTexture(1, 0.82, 0, 0.35)
+      rule:SetSize(valueX - x, 1)
+      rule:SetPoint("TOPLEFT", parent, "TOPLEFT", x, y + 4)
+    end
+  end
+  return rows, head
+end
+
+local function OpenTrackerItem(link)
+  db.trackerView = "item"
+  state.tradeOffset = 0
+  if link and link ~= state.link then SetItem(link) end
+  RedrawTracker()
+end
+
+-- small cumulative-profit chart (own little pool of lines/labels)
+local CUM_W, CUM_H = 330, 120
+local function BuildCumChart(parent)
+  local c = CreateFrame("Frame", nil, parent)
+  c:SetSize(CUM_W, CUM_H)
+  c:SetPoint("TOPLEFT", parent, "TOPLEFT", 396, -112)
+  local bg = c:CreateTexture(nil, "BACKGROUND", nil, -8)
+  bg:SetAllPoints()
+  bg:SetColorTexture(0.035, 0.035, 0.045, 0.85)
+  local head = parent:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+  head:SetPoint("BOTTOMLEFT", c, "TOPLEFT", 0, 4)
+  head:SetText("Cumulative profit")
+  c.lines, c.used, c.labels = {}, 0, {}
+  for i = 1, 4 do
+    local fs = c:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    fs:SetTextColor(0.62, 0.64, 0.70)
+    c.labels[i] = fs
+  end
+  c.zero = c:CreateTexture(nil, "ARTWORK")
+  c.zero:SetColorTexture(1, 1, 1, 0.25)
+  c.zero:SetSize(CUM_W, 1)
+  c.endDot = c:CreateTexture(nil, "OVERLAY")
+  c.endDot:SetSize(5, 5)
+  c.empty = c:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+  c.empty:SetPoint("CENTER")
+  c.empty:SetText("No trades in this period")
+  c:EnableMouse(true)
+  c:SetScript("OnEnter", function(self)
+    if not self.series then return end
+    local sr = self.series
+    GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+    GameTooltip:AddLine("Cumulative profit", 1, 1, 1)
+    GameTooltip:AddDoubleLine("Start (" .. date("%b %d", sr.first * 86400 + 43200) .. ")", ProfitMoney(sr[1]), 0.8, 0.8, 0.8)
+    GameTooltip:AddDoubleLine("Now", ProfitMoney(sr[#sr]), 0.8, 0.8, 0.8)
+    local lo, hi = math.huge, -math.huge
+    for _, v in ipairs(sr) do lo, hi = math.min(lo, v), math.max(hi, v) end
+    GameTooltip:AddDoubleLine("Lowest / highest", ProfitMoney(lo) .. " / " .. ProfitMoney(hi), 0.8, 0.8, 0.8)
+    GameTooltip:AddLine("Cash flow: sales after AH cut and refunds, minus purchases and deposits.", 0.5, 0.5, 0.5, true)
+    GameTooltip:Show()
+  end)
+  c:SetScript("OnLeave", function() GameTooltip:Hide() end)
+  return c
+end
+
+local function DrawCumChart(c, series)
+  for i = 1, c.used do c.lines[i]:Hide() end
+  c.used = 0
+  c.series = series
+  local has = series and #series > 0
+  c.empty:SetShown(not has)
+  c.zero:SetShown(has); c.endDot:SetShown(has)
+  for _, fs in ipairs(c.labels) do fs:SetShown(has) end
+  if not has then return end
+  local n = #series
+  local lo, hi = 0, 0
+  for i = 1, n do lo, hi = math.min(lo, series[i]), math.max(hi, series[i]) end
+  if hi - lo < 1 then hi = lo + 10000 end
+  local pad = (hi - lo) * 0.08
+  lo, hi = lo - pad, hi + pad
+  local function X(i) return (n == 1) and CUM_W / 2 or (i - 1) / (n - 1) * (CUM_W - 2) + 1 end
+  local function Y(v) return (v - lo) / (hi - lo) * CUM_H end
+  -- step through the series; long periods are thinned to ~1 point per 2 px
+  local step = math.max(1, math.floor(n / (CUM_W / 2)))
+  local final = series[n]
+  local col = final >= 0 and { 0.30, 0.90, 0.45 } or { 1.00, 0.40, 0.35 }
+  local px, py
+  local i = 1
+  while true do
+    local x, y = X(i), Y(series[i])
+    if px then
+      c.used = c.used + 1
+      local l = c.lines[c.used]
+      if not l then l = c:CreateLine(nil, "ARTWORK"); c.lines[c.used] = l end
+      l:SetColorTexture(col[1], col[2], col[3], 1)
+      l:SetThickness(1.75)
+      l:SetStartPoint("BOTTOMLEFT", c, px, py)
+      l:SetEndPoint("BOTTOMLEFT", c, x, y)
+      l:Show()
+    end
+    px, py = x, y
+    if i == n then break end
+    i = math.min(n, i + step)
+  end
+  c.zero:ClearAllPoints()
+  c.zero:SetPoint("LEFT", c, "BOTTOMLEFT", 0, Y(0))
+  c.endDot:SetColorTexture(col[1], col[2], col[3], 1)
+  c.endDot:ClearAllPoints()
+  c.endDot:SetPoint("CENTER", c, "BOTTOMLEFT", px, py)
+  local L = c.labels
+  L[1]:ClearAllPoints(); L[1]:SetPoint("RIGHT", c, "TOPLEFT", -4, -6); L[1]:SetText(ns.MoneyShort(math.max(hi - pad, 0)))
+  L[2]:ClearAllPoints(); L[2]:SetPoint("RIGHT", c, "BOTTOMLEFT", -4, 6)
+  L[2]:SetText(lo + pad < 0 and ("-" .. ns.MoneyShort(-(lo + pad))) or "0")
+  L[3]:ClearAllPoints(); L[3]:SetPoint("TOPLEFT", c, "BOTTOMLEFT", 0, -3); L[3]:SetText(date("%b %d", series.first * 86400 + 43200))
+  L[4]:ClearAllPoints(); L[4]:SetPoint("TOPRIGHT", c, "BOTTOMRIGHT", 0, -3); L[4]:SetText("today")
+end
+
+local function BuildTrackerPage(page)
+  trackerUI = { periodButtons = {}, viewButtons = {} }
+  local bar = CreateFrame("Frame", nil, page)
+  bar:SetSize(700, 18)
+  bar:SetPoint("TOPLEFT", page, "TOPLEFT", 18, -68)
+  local function Caption(text, anchor, x)
+    local fs = bar:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+    fs:SetPoint("LEFT", anchor, anchor == bar and "LEFT" or "RIGHT", x, 0)
+    fs:SetText(text)
+    return fs
+  end
+  local prev = Caption("VIEW", bar, 0)
+  for i, v in ipairs({ { "overview", "Overview", 70 }, { "item", "This item", 70 } }) do
+    local b = FlatButton(bar, v[2], v[3])
+    b:SetPoint("LEFT", prev, "RIGHT", i == 1 and 6 or 2, 0)
+    b.view = v[1]
+    b:SetScript("OnClick", function() db.trackerView = v[1]; RedrawTracker() end)
+    trackerUI.viewButtons[i] = b
+    prev = b
+  end
+  prev = Caption("PERIOD", prev, 14)
+  for i, d in ipairs({ 7, 30, 90, 0 }) do
+    local b = FlatButton(bar, d == 0 and "All" or (d .. "D"), 34)
+    b:SetPoint("LEFT", prev, "RIGHT", i == 1 and 6 or 2, 0)
+    b.days = d
+    b:SetScript("OnClick", function()
+      db.trackerPeriod = d; state.trackerOffset, state.tradeOffset = 0, 0; RedrawTracker()
+    end)
+    trackerUI.periodButtons[i] = b
+    prev = b
+  end
+  local hint = bar:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+  hint:SetPoint("LEFT", prev, "RIGHT", 12, 0)
+  hint:SetText("Sales count when you collect the gold.")
+
+  -- Overview: totals, cumulative chart, every item
+  local ov = CreateFrame("Frame", nil, page)
+  ov:SetAllPoints()
+  trackerUI.ov = ov
+  trackerUI.sum, trackerUI.sumHead = Panel(ov, SUMMARY_DEFS, 24, "All items", 330)
+  trackerUI.cum = BuildCumChart(ov)
+  trackerUI.rows, trackerUI.footer = TrackerTable(ov, -268, {
+    { "Item", 232, "LEFT" }, { "Spent", 108, "RIGHT" }, { "Sales (net)", 108, "RIGHT" },
+    { "Deposits", 100, "RIGHT" }, { "Profit", 120, "RIGHT" } }, TRACK_ROWS)
+  for _, row in ipairs(trackerUI.rows) do
+    row:SetScript("OnClick", function(self) if self.it then OpenTrackerItem(self.link) end end)
+    row:SetScript("OnEnter", function(self)
+      if not self.it then return end
+      local it = self.it
+      GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+      GameTooltip:AddLine(self.cells[1]:GetText() or "", 1, 1, 1)
+      GameTooltip:AddDoubleLine("Bought", it.qb .. " for " .. ns.Money(it.spent), 0.8, 0.8, 0.8, 1, 1, 1)
+      GameTooltip:AddDoubleLine("Sold", it.qs .. " for " .. ns.Money(it.gross), 0.8, 0.8, 0.8, 1, 1, 1)
+      GameTooltip:AddDoubleLine("AH cut", ns.Money(it.cut), 0.8, 0.8, 0.8)
+      GameTooltip:AddDoubleLine("Deposits paid / refunded", ns.Money(it.depPaid) .. " / " .. ns.Money(it.refund), 0.8, 0.8, 0.8)
+      GameTooltip:AddDoubleLine("Profit", ProfitMoney(it.profit), 1, 0.82, 0)
+      GameTooltip:AddLine("Click for this item's trades.", 0.5, 0.5, 0.5)
+      GameTooltip:Show()
+    end)
+    row:SetScript("OnLeave", function() GameTooltip:Hide() end)
+  end
+  trackerUI.empty = ov:CreateFontString(nil, "OVERLAY", "GameFontDisable")
+  trackerUI.empty:SetPoint("TOPLEFT", ov, "TOPLEFT", 22, -292)
+  trackerUI.empty:SetWidth(660)
+  trackerUI.empty:SetJustifyH("LEFT")
+  trackerUI.empty:SetText("Nothing recorded in this period yet. Purchases are recorded when you buy, deposits when " ..
+    "an auction is created, and sales when you collect the gold from the mailbox.")
+
+  -- This item: its numbers and every trade
+  local iv = CreateFrame("Frame", nil, page)
+  iv:SetAllPoints()
+  trackerUI.iv = iv
+  trackerUI.item, trackerUI.itemHead = Panel(iv, ITEM_DEFS, 24, "This item", 330)
+  local back = FlatButton(iv, "< Overview", 80)
+  back:SetPoint("TOPLEFT", iv, "TOPLEFT", 396, -92)
+  back:SetScript("OnClick", function() db.trackerView = "overview"; RedrawTracker() end)
+  local chartBtn = FlatButton(iv, "Price chart", 80)
+  chartBtn:SetPoint("LEFT", back, "RIGHT", 4, 0)
+  chartBtn:SetScript("OnClick", function() if state.link then SelectTab(1) end end)
+  trackerUI.itemNote = iv:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+  trackerUI.itemNote:SetPoint("TOPLEFT", iv, "TOPLEFT", 396, -122)
+  trackerUI.itemNote:SetWidth(330)
+  trackerUI.itemNote:SetJustifyH("LEFT")
+  trackerUI.itemNote:SetText("Shows the item open in the price chart. Pick another from the Overview table, " ..
+    "or click one at the auction house.")
+  trackerUI.trades, trackerUI.tradesFooter = TrackerTable(iv, -268, {
+    { "Date", 150, "LEFT" }, { "What", 150, "LEFT" }, { "Qty", 70, "RIGHT" },
+    { "Each", 110, "RIGHT" }, { "Total", 120, "RIGHT" } }, TRACK_ROWS)
+  for _, row in ipairs(trackerUI.trades) do row:EnableMouse(false) end
+
+  page:EnableMouseWheel(true)
+  page:SetScript("OnMouseWheel", function(_, delta)
+    if db.trackerView == "item" then state.tradeOffset = (state.tradeOffset or 0) - delta * 3
+    else state.trackerOffset = (state.trackerOffset or 0) - delta * 3 end
+    RedrawTracker()
+  end)
+end
+
+-- every recorded trade for one item, newest first
+local function ItemTrades(id, since)
+  local L, out = Ledger(), {}
+  for _, r in ipairs(L.buys) do
+    if r[2] == id and (not since or r[1] >= since) then out[#out + 1] = { r[1], "Bought", r[3], -r[4] } end
+  end
+  for _, r in ipairs(L.sales) do
+    if r[2] == id and (not since or r[1] >= since) then
+      out[#out + 1] = { r[1], "Sold (after AH cut)", r[3], r[4] - r[5] }
+      if r[6] and r[6] > 0 then out[#out + 1] = { r[1], "Deposit refunded", nil, r[6] } end
+    end
+  end
+  for _, r in ipairs(L.posts) do
+    if r[2] == id and (not since or r[1] >= since) then out[#out + 1] = { r[1], "Listed (deposit)", r[3], -r[4] } end
+  end
+  table.sort(out, function(a, b) return a[1] > b[1] end)
+  return out
+end
+
+function RedrawTracker()
+  if not trackerUI then return end
+  local period = db.trackerPeriod or 30
+  local view = db.trackerView or "overview"
+  if view == "item" and not ns.ItemIDFromLink(state.link or "") then view = "overview" end
+  for _, b in ipairs(trackerUI.periodButtons) do b:SetActive(b.days == period) end
+  for _, b in ipairs(trackerUI.viewButtons) do b:SetActive(b.view == view) end
+  trackerUI.ov:SetShown(view == "overview")
+  trackerUI.iv:SetShown(view == "item")
+  local agg = Aggregate(period)
+  local periodText = period == 0 and "all time" or ("last " .. period .. " days")
+
+  if view == "overview" then
+    local t = agg.tot
+    local sv = trackerUI.sum
+    sv.spent:SetText(t.spent > 0 and ("|cffff7070-|r" .. ns.Money(t.spent)) or ns.Money(0))
+    sv.gross:SetText(ns.Money(t.gross))
+    sv.cut:SetText(t.cut > 0 and ("|cffff7070-|r" .. ns.Money(t.cut)) or ns.Money(0))
+    sv.depPaid:SetText(t.depPaid > 0 and ("|cffff7070-|r" .. ns.Money(t.depPaid)) or ns.Money(0))
+    sv.refund:SetText(ns.Money(t.refund))
+    sv.depCost:SetText(SignedMoney(-t.depCost))
+    sv.profit:SetText(ProfitMoney(t.profit))
+    sv.units:SetText(t.qb .. " / " .. t.qs)
+    trackerUI.sumHead:SetText("All items  |cff999999" .. periodText .. "|r")
+    DrawCumChart(trackerUI.cum, agg.series)
+
+    local list = agg.list
+    local n = #list
+    state.trackerOffset = math.max(0, math.min(state.trackerOffset or 0, math.max(0, n - TRACK_ROWS)))
+    for r = 1, TRACK_ROWS do
+      local row = trackerUI.rows[r]
+      local it = list[state.trackerOffset + r]
+      if it then
+        local label, link = ItemLabel(it.id)
+        row.cells[1]:SetText(label)
+        row.cells[2]:SetText(it.spent > 0 and ns.Money(it.spent) or "|cff808080-|r")
+        row.cells[3]:SetText(it.net ~= 0 and ns.Money(it.net) or "|cff808080-|r")
+        row.cells[4]:SetText(it.depCost ~= 0 and SignedMoney(-it.depCost) or "|cff808080-|r")
+        row.cells[5]:SetText(ProfitMoney(it.profit))
+        row.it, row.link = it, link
+        row:Show()
+      else
+        row.it, row.link = nil, nil
+        row:Hide()
+      end
+    end
+    trackerUI.empty:SetShown(n == 0)
+    trackerUI.footer:SetText(n > 0 and string.format("%d items%s. Click an item for its trades. Profit = sales - AH cut " ..
+      "- purchases - lost deposits; items you still hold count as spent until sold.", n,
+      n > TRACK_ROWS and " (scroll for more)" or "") or "")
+    return
+  end
+
+  -- This item
+  local id = ns.ItemIDFromLink(state.link or "")
+  trackerUI.itemHead:SetText((ItemLabel(id)) .. "  |cff999999" .. periodText .. "|r")
+  local it = agg.items[id]
+  local values = {}
+  local liveP, age = LivePrice(id)
+  local price = liveP or (#state.hist > 0 and state.hist[#state.hist].low) or nil
+  values.price = price and (ns.Money(price) .. (liveP and (" |cff40ff40live " .. AgeText(age) .. "|r") or " |cff808080scan|r"))
+  if it then
+    local avgBuy = it.qb > 0 and it.spent / it.qb
+    local avgSell = it.qs > 0 and it.net / it.qs
+    values.bought = it.qb > 0 and (it.qb .. " @ " .. ns.MoneyTag(avgBuy)) or "0"
+    values.sold = it.qs > 0 and (it.qs .. " @ " .. ns.MoneyTag(avgSell)) or "0"
+    if avgBuy and avgSell then values.margin = ProfitMoney(avgSell - avgBuy) end
+    local held = math.max(0, it.qb - it.qs)
+    values.held = tostring(held)
+    if price and held > 0 then
+      values.value = ns.Money(held * price)
+      values.ifSold = ProfitMoney(it.profit + held * price * 0.95)
+    end
+    values.profit = ProfitMoney(it.profit)
+  end
+  for k, fs in pairs(trackerUI.item) do fs:SetText(values[k] or "|cff808080-|r") end
+
+  local trades = ItemTrades(id, period > 0 and (time() - period * 86400) or nil)
+  local n = #trades
+  state.tradeOffset = math.max(0, math.min(state.tradeOffset or 0, math.max(0, n - TRACK_ROWS)))
+  for r = 1, TRACK_ROWS do
+    local row = trackerUI.trades[r]
+    local tr = trades[state.tradeOffset + r]
+    if tr then
+      local c = row.cells
+      c[1]:SetText(date("%b %d  %H:%M", tr[1]))
+      c[2]:SetText(tr[2])
+      c[3]:SetText(tr[3] and tostring(tr[3]) or "")
+      c[4]:SetText((tr[3] and tr[3] > 0) and ns.Money(math.abs(tr[4]) / tr[3]) or "")
+      c[5]:SetText(ProfitMoney(tr[4]))
+      row:Show()
+    else
+      row:Hide()
+    end
+  end
+  trackerUI.tradesFooter:SetText(n == 0 and "No recorded trades for this item in this period." or
+    string.format("%d trades, newest first%s.", n, n > TRACK_ROWS and " (scroll for more)" or ""))
+end
+
+---------------------------------------------------------------------------
 -- Refresh / item loading
 ---------------------------------------------------------------------------
 local function Refresh()
   if not frame then return end
   local msg
-  if not ns.AuctionatorReady() then
+  if db.tab == 4 then
+    -- the tracker works without an item or Auctionator history
+  elseif not ns.AuctionatorReady() then
     msg = "Auctionator isn't loaded."
   elseif not state.link then
     msg = "Search an item in Auctionator or the auction house,\nshift-click / drag an item here,\nor hover an item and type /aph"
   elseif #state.hist == 0 then
     msg = "No Auctionator price history for this item yet.\nRun a full scan or search it at the auction house."
+  end
+  local page = pages[db.tab]
+  if page and page.build and not msg then
+    local build = page.build
+    page.build = nil
+    build(page)
   end
   for i, p in ipairs(pages) do p:SetShown(not msg and i == db.tab) end
   if msg then
@@ -1050,7 +1885,7 @@ local function Refresh()
     return
   end
   frame.empty:Hide()
-  local redraw = (db.tab == 1 and RedrawChart) or (db.tab == 2 and RedrawWeek) or RedrawDaily
+  local redraw = (db.tab == 1 and RedrawChart) or (db.tab == 2 and RedrawWeek) or (db.tab == 3 and RedrawDaily) or RedrawTracker
   local t0 = debugprofilestop and debugprofilestop()
   local ok, err = pcall(redraw)
   if t0 then ns.perf.redraw, ns.perf.redrawTab = debugprofilestop() - t0, db.tab end
@@ -1065,7 +1900,7 @@ local function SetPortrait(tex)
   if p then p:SetTexture(tex) end
 end
 
-local function SetItem(link, extraKeys)
+function SetItem(link, extraKeys)
   if not link then return end
   if not link:find("item:") then
     local _, l = GetItemInfo(link)
@@ -1154,8 +1989,8 @@ local OPTIONS = {
     tip = "Price 7 days ago, 30-day trend and 7-day forecast on every item tooltip. Turning this off also skips all tooltip work." },
   { key = "tooltipShift", label = "Only while holding Shift", indent = 18, needs = "tooltip",
     tip = "Keep tooltips clean; hold Shift to see the price lines." },
-  { key = "tooltipBuys", label = "Show my last purchase in tooltips", indent = 18, needs = "tooltip" },
-  { "-", "Chart" },
+  { key = "tooltipBuys", label = "Show my last purchase", indent = 18, needs = "tooltip" },
+  { "-", "Purchases" },
   { key = "showPurchases", label = "Show my purchases on the chart",
     tip = "Marks each auction house purchase you've made with this addon installed, and draws a line at the last price you paid." },
   { "-", "Auction house" },
@@ -1167,15 +2002,84 @@ local OPTIONS = {
     onChange = function() if UpdateLaunchers then UpdateLaunchers() end end },
 }
 
-local function BuildOptions(parent, x, y)
-  local checks = {}
-  for _, o in ipairs(OPTIONS) do
+local APPEARANCE = {
+  { "-", "Chart appearance" },
+  { preset = true, label = "Preset", choices = { { "game", "Game" }, { "scientific", "Scientific" } },
+    tip = "Scientific is a dark take on R's ggplot2 theme_bw(): panel border, fine grid, point markers, " ..
+          "colour-blind-safe colours, clean type, axis titles, caption and legend. Any change below makes it Custom." },
+  { skey = "panel", label = "Background", choices = { { "black", "Black" }, { "dark", "Dark" }, { "charcoal", "Charcoal" } } },
+  { skey = "grid", label = "Gridlines", choices = { { "none", "None" }, { "major", "Major" }, { "fine", "Fine" } } },
+  { skey = "palette", label = "Colours", choices = { { "classic", "Classic" }, { "okabe", "Okabe-Ito" }, { "viridis", "Viridis" } },
+    tip = "Okabe-Ito and Viridis are colour-blind-safe palettes widely used in scientific figures." },
+  { skey = "width", label = "Line width", choices = { { "thin", "Thin" }, { "normal", "Normal" }, { "thick", "Thick" } } },
+  { skey = "points", label = "Data points", choices = { { "none", "None" }, { "circle", "Dot" }, { "ring", "Ring" }, { "triangle", "Tri" } } },
+  { skey = "band", label = "Forecast range", choices = { { "shaded", "Shaded" }, { "lines", "Lines" } } },
+  { skey = "legend", label = "Legend", choices = { { "off", "Off" }, { "left", "Left" }, { "right", "Right" } } },
+  { skey = "font", label = "Chart font", choices = { { "game", "Game" }, { "clean", "Clean" } },
+    tip = "Clean uses Liberation Sans (bundled; metrically compatible with Arial/Helvetica, the usual ggplot look)." },
+  { skey = "border", label = "Panel border", check = true },
+  { skey = "ticks", label = "Tick marks", check = true },
+  { skey = "fill", label = "Shade under price line", check = true },
+  { skey = "titles", label = "Axis titles and caption", check = true,
+    tip = "Adds axis titles and a caption with the number of days, the forecast model and what the band means." },
+}
+
+local OptionsChanged -- set below; re-syncs every options view
+
+local function AddTip(widget, title, tip)
+  if not tip then return end
+  widget:HookScript("OnEnter", function(self)
+    GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+    GameTooltip:AddLine(title, 1, 1, 1)
+    GameTooltip:AddLine(tip, 0.8, 0.8, 0.8, true)
+    GameTooltip:Show()
+  end)
+  widget:HookScript("OnLeave", function() GameTooltip:Hide() end)
+end
+
+local optionViews = {}
+
+local function BuildOptions(parent, x, y, list)
+  local rows = {}
+  local first = true
+  for _, o in ipairs(list) do
     if o[1] == "-" then
-      y = y - (#checks > 0 and 8 or 0)
+      y = y - (first and 0 or 8)
       local h = parent:CreateFontString(nil, "OVERLAY", "GameFontNormal")
       h:SetPoint("TOPLEFT", x, y)
       h:SetText(o[2])
       y = y - 18
+    elseif o.choices then
+      local lbl = parent:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+      lbl:SetPoint("TOPLEFT", x, y - 4)
+      lbl:SetText(o.label)
+      local row = { buttons = {} }
+      local prev
+      for i, ch in ipairs(o.choices) do
+        local b = FlatButton(parent, ch[2], (#o.choices >= 4) and 44 or 60)
+        if prev then b:SetPoint("LEFT", prev, "RIGHT", 2, 0) else b:SetPoint("TOPLEFT", x + 92, y - 1) end
+        b.value = ch[1]
+        b:SetScript("OnClick", function()
+          if o.preset then
+            local p = STYLE_PRESETS[ch[1]]
+            for k, v in pairs(p) do db.style[k] = v end
+            db.style.preset = ch[1]
+          else
+            db.style[o.skey] = ch[1]
+            db.style.preset = "custom"
+          end
+          OptionsChanged()
+        end)
+        if i == 1 then AddTip(b, o.label, o.tip) end
+        row.buttons[i] = b
+        prev = b
+      end
+      function row:Sync()
+        local cur = o.preset and db.style.preset or db.style[o.skey]
+        for _, b in ipairs(self.buttons) do b:SetActive(b.value == cur) end
+      end
+      rows[#rows + 1] = row
+      y = y - 22
     else
       local cb = CreateFrame("CheckButton", nil, parent, "UICheckButtonTemplate")
       cb:SetSize(22, 22)
@@ -1187,37 +2091,46 @@ local function BuildOptions(parent, x, y)
       end
       text:SetFontObject("GameFontHighlightSmall")
       text:SetText(o.label)
-      cb.opt, cb.label = o, text
+      cb.label = text
       cb:SetScript("OnClick", function(self)
-        db[o.key] = self:GetChecked() and true or false
+        local on = self:GetChecked() and true or false
+        if o.check then
+          db.style[o.skey] = on
+          db.style.preset = "custom"
+        else
+          db[o.key] = on
+        end
         if o.onChange then o.onChange() end
-        for _, other in ipairs(checks) do other:Sync() end
-        if frame and frame:IsShown() then Refresh() end
+        OptionsChanged()
       end)
-      if o.tip then
-        cb:SetScript("OnEnter", function(self)
-          GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
-          GameTooltip:AddLine(o.label, 1, 1, 1)
-          GameTooltip:AddLine(o.tip, 0.8, 0.8, 0.8, true)
-          GameTooltip:Show()
-        end)
-        cb:SetScript("OnLeave", function() GameTooltip:Hide() end)
-      end
+      AddTip(cb, o.label, o.tip)
       function cb:Sync()
         local on
-        if o.get then on = o.get() else on = db[o.key] end
+        if o.check then on = db.style[o.skey]
+        elseif o.get then on = o.get()
+        else on = db[o.key] end
         self:SetChecked(on and true or false)
         local enabled = not o.needs or db[o.needs]
         if enabled then self:Enable(); self.label:SetTextColor(1, 1, 1)
         else self:Disable(); self.label:SetTextColor(0.5, 0.5, 0.5) end
       end
-      checks[#checks + 1] = cb
+      rows[#rows + 1] = cb
       y = y - 22
     end
+    first = false
   end
-  parent:HookScript("OnShow", function() for _, c in ipairs(checks) do c:Sync() end end)
-  for _, c in ipairs(checks) do c:Sync() end
+  local view = { rows = rows }
+  function view:Sync() for _, r in ipairs(self.rows) do r:Sync() end end
+  optionViews[#optionViews + 1] = view
+  parent:HookScript("OnShow", function() view:Sync() end)
+  view:Sync()
   return y
+end
+
+function OptionsChanged()
+  for _, v in ipairs(optionViews) do v:Sync() end
+  if frame and frame.tooltipCheck then frame.tooltipCheck:SetChecked(db.tooltip and true or false) end
+  if frame and frame:IsShown() then Refresh() end
 end
 
 local settingsBuilt = false
@@ -1232,7 +2145,12 @@ function ns.BuildSettingsPanel()
   local sub = panel:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
   sub:SetPoint("TOPLEFT", title, "BOTTOMLEFT", 0, -6)
   sub:SetText("Type /aph to open the price chart.")
-  BuildOptions(panel, 16, -60)
+  panel:SetScript("OnShow", function(self)
+    if self.built then return end
+    self.built = true -- controls are created the first time the page is opened
+    BuildOptions(self, 16, -60, OPTIONS)
+    BuildOptions(self, 300, -60, APPEARANCE)
+  end)
   local category = Settings.RegisterCanvasLayoutCategory(panel, panel.name)
   Settings.RegisterAddOnCategory(category)
   ns.settingsCategory = category
@@ -1241,7 +2159,7 @@ end
 local function BuildOptionsPopup(anchor)
   local pop = CreateFrame("Frame", nil, frame)
   pop:SetFrameStrata("DIALOG")
-  pop:SetSize(250, 10)
+  pop:SetSize(580, 10)
   pop:SetPoint("BOTTOMRIGHT", anchor, "TOPRIGHT", 0, 6)
   pop:EnableMouse(true)
   local border = pop:CreateTexture(nil, "BACKGROUND", nil, -8)
@@ -1251,14 +2169,15 @@ local function BuildOptionsPopup(anchor)
   bg:SetPoint("TOPLEFT", 1, -1)
   bg:SetPoint("BOTTOMRIGHT", -1, 1)
   bg:SetColorTexture(0.06, 0.06, 0.08, 0.97)
-  local bottom = BuildOptions(pop, 12, -10)
-  pop:SetHeight(-bottom + 8)
+  local b1 = BuildOptions(pop, 12, -10, OPTIONS)
+  local b2 = BuildOptions(pop, 252, -10, APPEARANCE)
+  pop:SetHeight(-math.min(b1, b2) + 8)
   pop:Hide()
   frame:HookScript("OnHide", function() pop:Hide() end)
   return pop
 end
 
-local function SelectTab(i)
+function SelectTab(i)
   db.tab = i
   if PanelTemplates_SetTab and pcall(PanelTemplates_SetTab, frame, i) then
     -- styled by the game's tab templates
@@ -1321,12 +2240,14 @@ end
 
 local perf = { mem = nil, memAt = -100, cpu = nil }
 
+local perfParts, perfLast = {}, nil
 local function UpdatePerfText()
   local now = GetTime()
   -- UpdateAddOnMemoryUsage walks every add-on's memory, so it's sampled sparingly
   if now - perf.memAt >= 10 then perf.mem, perf.memAt = GetMemoryKB(), now end
   perf.cpu = GetCPU()
-  local parts = {}
+  local parts = perfParts
+  wipe(parts)
   local cpu = perf.cpu
   if cpu and cpu.recent then
     parts[#parts + 1] = "|cff8a8d96CPU|r " .. Graded(cpu.recent, 0.1, 0.5, "%.3f") .. " ms/frame"
@@ -1344,7 +2265,8 @@ local function UpdatePerfText()
   if ns.perf.redraw then
     parts[#parts + 1] = "|cff8a8d96DRAW|r " .. Graded(ns.perf.redraw, 8, 25, "%.1f") .. " ms"
   end
-  frame.perfText:SetText(table.concat(parts, "   "))
+  local text = table.concat(parts, "   ")
+  if text ~= perfLast then perfLast = text; frame.perfText:SetText(text) end
 end
 
 local function ShowPerfTooltip(self)
@@ -1366,7 +2288,7 @@ local function ShowPerfTooltip(self)
   end
   if perf.mem then GameTooltip:AddDoubleLine("Memory", string.format("%.0f KB", perf.mem), 0.8, 0.8, 0.8, 1, 1, 1) end
   if ns.perf.redraw then
-    local names = { "Price Chart", "By Weekday", "Daily Prices" }
+    local names = { "Price Chart", "By Weekday", "Daily Prices", "Profit" }
     GameTooltip:AddDoubleLine("Last redraw (" .. (names[ns.perf.redrawTab] or "?") .. ")",
       string.format("%.1f ms", ns.perf.redraw), 0.8, 0.8, 0.8, 1, 1, 1)
   end
@@ -1376,8 +2298,10 @@ local function ShowPerfTooltip(self)
   GameTooltip:AddLine(" ")
   GameTooltip:AddLine("Redraws and ARIMA fits only happen when you change item, range or tab, " ..
     "so the per-frame cost stays near zero while the window is idle.", 0.6, 0.6, 0.6, true)
-  GameTooltip:AddLine("Memory includes garbage the game hasn't collected yet, so it rises and drops " ..
-    "in a sawtooth; what matters is that it doesn't keep climbing.", 0.6, 0.6, 0.6, true)
+  GameTooltip:AddLine("Memory includes temporary garbage the game hasn't cleaned up yet, so it climbs while " ..
+    "you browse and drops when the game's garbage collector runs.", 0.6, 0.6, 0.6, true)
+  GameTooltip:AddLine("Click to clean up now and see what the addon really uses (cleans every add-on; " ..
+    "may cause a brief hitch).", 0.4, 0.8, 1, true)
   GameTooltip:Show()
 end
 
@@ -1390,6 +2314,19 @@ local function BuildPerfStrip()
   hit:SetSize(300, 20)
   hit:EnableMouse(true)
   hit:SetScript("OnEnter", ShowPerfTooltip)
+  -- click: let the game collect garbage now, then report what this addon really keeps
+  hit:SetScript("OnMouseUp", function(self)
+    local before = GetMemoryKB()
+    collectgarbage("collect")
+    local after = GetMemoryKB()
+    perf.mem, perf.memAt = after, GetTime()
+    if before and after then
+      print(string.format("|cffffd100Price History:|r memory %.0f KB -> %.0f KB after cleanup " ..
+        "(%.0f KB was temporary garbage).", before, after, math.max(0, before - after)))
+    end
+    UpdatePerfText()
+    ShowPerfTooltip(self)
+  end)
   hit:SetScript("OnLeave", function() GameTooltip:Hide() end)
   -- one tick per second, only while the window is open
   local ticker
@@ -1531,20 +2468,20 @@ function BuildFrame()
 
   -- Pages
   pages = {}
-  for i = 1, 3 do
+  for i = 1, 4 do
     local p = CreateFrame("Frame", nil, frame)
     p:SetAllPoints()
     p:Hide()
     pages[i] = p
   end
   BuildChartPage(pages[1])
-  BuildWeekPage(pages[2])
-  BuildDailyPage(pages[3])
+  -- the other tabs are built the first time you open them
+  pages[2].build, pages[3].build, pages[4].build = BuildWeekPage, BuildDailyPage, BuildTrackerPage
   plot:SetScript("OnReceiveDrag", OnDrop)
 
   -- Tabs under the window, like the auction house's Buy/Sell/Auctions tabs
   frame.Tabs = {}
-  local names = { "Price Chart", "By Weekday", "Daily Prices" }
+  local names = { "Price Chart", "By Weekday", "Daily Prices", "Profit" }
   for i, name in ipairs(names) do
     local ok, tab = pcall(CreateFrame, "Button", "AuctionatorPriceHistoryFrameTab" .. i, frame, "PanelTabButtonTemplate")
     if not ok or not tab then
@@ -1577,11 +2514,19 @@ function BuildFrame()
   optionsBtn:SetSize(70, 20)
   optionsBtn:SetPoint("RIGHT", refresh, "LEFT", -4, 0)
   optionsBtn:SetText("Options")
-  local pop = BuildOptionsPopup(optionsBtn)
-  optionsBtn:SetScript("OnClick", function() pop:SetShown(not pop:IsShown()) end)
+  local pop
+  optionsBtn:SetScript("OnClick", function()
+    pop = pop or BuildOptionsPopup(optionsBtn) -- built on first use
+    pop:SetShown(not pop:IsShown())
+  end)
   local follow = MakeCheck("Follow AH", "follow",
     "Show whatever item you're looking at in Auctionator or the auction house.")
   follow:SetPoint("RIGHT", optionsBtn, "LEFT", -72, 0)
+  local tips = MakeCheck("Tooltips", "tooltip",
+    "Add price lines (7 days ago, trend, forecast, your last buy) to item tooltips. More choices under Options.")
+  tips:SetPoint("RIGHT", follow, "LEFT", -66, 0)
+  tips:HookScript("OnClick", function() OptionsChanged() end)
+  frame.tooltipCheck = tips
 
   frame:SetScript("OnHide", function() GameTooltip:Hide() end)
   BuildPerfStrip()
@@ -1723,6 +2668,8 @@ local function RecordPurchase(itemID, unit, qty)
   if not list then list = {}; db.purchases[key] = list end
   list[#list + 1] = { t = time(), u = math.floor(unit + 0.5), q = qty or 1, c = UnitName and UnitName("player") or nil }
   while #list > MAX_BUYS_PER_ITEM do table.remove(list, 1) end
+  local name = GetItemInfo(itemID)
+  LedgerAdd("buys", { time(), itemID, qty or 1, math.floor(unit * (qty or 1) + 0.5) }, name)
   if frame and frame:IsShown() and ns.ItemIDFromLink(state.link or "") == itemID then Refresh() end
 end
 
@@ -1755,6 +2702,119 @@ local function FindAuction(auctionID)
   return nil
 end
 
+-- Listing deposits: computed when you post, recorded once the game confirms the auction exists.
+local posting = {}
+
+local function ItemFromLocation(loc)
+  local id, name
+  if loc and C_Item then
+    if C_Item.GetItemID then local ok, v = pcall(C_Item.GetItemID, loc); if ok then id = v end end
+    if C_Item.GetItemName then local ok, v = pcall(C_Item.GetItemName, loc); if ok then name = v end end
+  end
+  return id, name
+end
+
+local function OnPost(isCommodity, loc, duration, quantity)
+  local AH = C_AuctionHouse
+  local id, name = ItemFromLocation(loc)
+  if not id then return end
+  local dep
+  if isCommodity and AH.CalculateCommodityDeposit then
+    local ok, v = pcall(AH.CalculateCommodityDeposit, id, duration, quantity); dep = ok and v or nil
+  elseif AH.CalculateItemDeposit then
+    local ok, v = pcall(AH.CalculateItemDeposit, loc, duration, quantity); dep = ok and v or nil
+  end
+  posting[#posting + 1] = { id = id, name = name, q = quantity or 1, dep = dep or 0, t = GetTime() }
+end
+
+local function OnAuctionCreated()
+  local now = GetTime()
+  while posting[1] and now - posting[1].t > 120 do table.remove(posting, 1) end -- abandoned posts
+  local p = table.remove(posting, 1)
+  if p then LedgerAdd("posts", { time(), p.id, p.q, p.dep }, p.name) end
+end
+
+-- Sales: read from the "Auction successful" invoice at the moment you collect the gold,
+-- so each sale is counted exactly once (gold can only be taken once).
+local recentTakes = {}
+local function NameToID(name)
+  local L = Ledger()
+  for id, n in pairs(L.names) do if n == name then return id end end
+  local _, link = GetItemInfo(name)
+  return link and ns.ItemIDFromLink(link)
+end
+
+local function OnTakeMail(index)
+  if not index or not GetInboxInvoiceInfo then return end
+  local invoiceType, itemName, _, bid, _, deposit, consignment, _, _, _, count = GetInboxInvoiceInfo(index)
+  if invoiceType ~= "seller" or not itemName then return end
+  local _, _, _, subject, money, _, daysLeft = GetInboxHeaderInfo(index)
+  if not money or money <= 0 then return end
+  local key = table.concat({ index, subject or "", money, math.floor((daysLeft or 0) * 1440) }, "|")
+  local now = GetTime()
+  if recentTakes[key] and now - recentTakes[key] < 5 then return end -- double-click guard
+  recentTakes[key] = now
+  local arrived = time() - math.max(0, 30 - (daysLeft or 30)) * 86400
+  local id = NameToID(itemName)
+  LedgerAdd("sales", { math.floor(arrived), id or 0, count or 1, bid or 0, consignment or 0, deposit or 0 },
+    nil)
+  if not id then Ledger().names[0] = "Unknown items" end
+  if frame and frame:IsShown() and db.tab == 4 then Refresh() end
+end
+
+local mailHooked = false
+local function HookMail()
+  if mailHooked then return end
+  mailHooked = true
+  if TakeInboxMoney then hooksecurefunc("TakeInboxMoney", OnTakeMail) end
+  if AutoLootMailItem then hooksecurefunc("AutoLootMailItem", OnTakeMail) end
+end
+
+-- Live price from the search results the AH just returned
+local function CaptureLiveCommodity(itemID)
+  local AH = C_AuctionHouse
+  if not (itemID and AH and AH.GetNumCommoditySearchResults) then return false end
+  local ok, n = pcall(AH.GetNumCommoditySearchResults, itemID)
+  if not ok or not n or n == 0 then return false end
+  local k = itemID .. ":" .. n
+  if k == buying.lastLiveKey and GetTime() - (buying.lastLiveAt or 0) < 2 then return false end
+  buying.lastLiveKey, buying.lastLiveAt = k, GetTime()
+  local best
+  for i = 1, math.min(n, 3) do
+    local ok2, r = pcall(AH.GetCommoditySearchResultInfo, itemID, i)
+    if ok2 and r and r.unitPrice and (not best or r.unitPrice < best) then best = r.unitPrice end
+  end
+  return SetLive(itemID, best)
+end
+
+local function CaptureLiveItem(itemKey)
+  local AH = C_AuctionHouse
+  if not (itemKey and itemKey.itemID and AH and AH.GetNumItemSearchResults) then return false end
+  local ok, n = pcall(AH.GetNumItemSearchResults, itemKey)
+  if not ok or not n or n == 0 then return false end
+  local best
+  local k = itemKey.itemID .. ":" .. (itemKey.itemLevel or 0) .. ":" .. n
+  if k == buying.lastLiveKey and GetTime() - (buying.lastLiveAt or 0) < 2 then return false end
+  buying.lastLiveKey, buying.lastLiveAt = k, GetTime()
+  -- results come back cheapest first, so the first few listings are enough
+  for i = 1, math.min(n, 10) do
+    local ok2, r = pcall(AH.GetItemSearchResultInfo, itemKey, i)
+    if ok2 and r and r.buyoutAmount and r.buyoutAmount > 0 then
+      local each = r.buyoutAmount / math.max(r.quantity or 1, 1)
+      if not best or each < best then best = each end
+    end
+  end
+  return SetLive(itemKey.itemID, best and math.floor(best + 0.5))
+end
+
+local liveRedrawPending = false
+local function LiveChanged(itemID)
+  if liveRedrawPending or not frame or not frame:IsShown() then return end
+  if itemID ~= ns.ItemIDFromLink(state.link or "") and db.tab ~= 4 then return end
+  liveRedrawPending = true
+  C_Timer.After(0.3, function() liveRedrawPending = false; Refresh() end)
+end
+
 local purchaseHooked = false
 local function HookPurchases()
   local AH = C_AuctionHouse
@@ -1773,6 +2833,17 @@ local function HookPurchases()
       if not c.total and c.qty then c.total = CommodityCost(itemID, c.qty) end
       c.confirmed = true
     end)
+  end
+  if AH.PostCommodity then
+    hooksecurefunc(AH, "PostCommodity", function(loc, duration, quantity) OnPost(true, loc, duration, quantity) end)
+  end
+  if AH.PostItem then
+    hooksecurefunc(AH, "PostItem", function(loc, duration, quantity) OnPost(false, loc, duration, quantity) end)
+  end
+  for _, fn in ipairs({ "ConfirmPostCommodity", "ConfirmPostItem" }) do
+    if AH[fn] then -- a confirmation dialog can delay the post; keep the pending entry fresh
+      hooksecurefunc(AH, fn, function() local last = posting[#posting]; if last then last.t = GetTime() end end)
+    end
   end
   if AH.PlaceBid then
     hooksecurefunc(AH, "PlaceBid", function(auctionID, bidAmount)
@@ -1834,8 +2905,14 @@ local function AddTooltipLines(tt, link, needShow)
     return
   end
   if s.weekAgo then
-    s.line1 = s.line1 or (ns.Money(s.weekAgo) .. "  " .. ns.Pct(s.weekChange))
-    tt:AddDoubleLine("Price 7 days ago", s.line1, 0.6, 0.8, 1)
+    local liveP = LivePrice(ns.ItemIDFromLink(link))
+    if liveP then
+      tt:AddDoubleLine("Price 7 days ago", ns.Money(s.weekAgo) .. "  " .. ns.Pct((liveP - s.weekAgo) / s.weekAgo) ..
+        " |cff40ff40vs live|r", 0.6, 0.8, 1)
+    else
+      s.line1 = s.line1 or (ns.Money(s.weekAgo) .. "  " .. ns.Pct(s.weekChange))
+      tt:AddDoubleLine("Price 7 days ago", s.line1, 0.6, 0.8, 1)
+    end
   end
   if s.trendLabel then
     s.line2 = s.line2 or (TrendColor(s.trendLabel) .. s.trendLabel .. "|r " .. ns.Pct(s.weeklyPct) .. "/wk")
@@ -1881,7 +2958,7 @@ ev:RegisterEvent("PLAYER_LOGIN")
 for _, e in ipairs({ "AUCTION_HOUSE_SHOW", "AUCTION_HOUSE_CLOSED", "COMMODITY_SEARCH_RESULTS_UPDATED",
                      "ITEM_SEARCH_RESULTS_UPDATED", "AUCTION_ITEM_LIST_UPDATE",
                      "COMMODITY_PRICE_UPDATED", "COMMODITY_PURCHASE_SUCCEEDED", "COMMODITY_PURCHASE_FAILED",
-                     "AUCTION_HOUSE_PURCHASE_COMPLETED" }) do
+                     "AUCTION_HOUSE_PURCHASE_COMPLETED", "AUCTION_HOUSE_AUCTION_CREATED" }) do
   pcall(ev.RegisterEvent, ev, e) -- some events only exist on some clients
 end
 
@@ -1925,10 +3002,17 @@ ev:SetScript("OnEvent", function(self, event, arg1, arg2)
   elseif event == "PLAYER_LOGIN" then
     EnsureDB()
     pcall(HookPurchases)
-    if ns.BuildSettingsPanel then pcall(ns.BuildSettingsPanel) end
+    pcall(HookMail)
+    pcall(Ledger) -- set up the ledger (and import earlier purchases) once
+    if ns.BuildSettingsPanel then
+      local okS, errS = pcall(ns.BuildSettingsPanel)
+      if not okS then Report("settings page: " .. tostring(errS)) end
+    end
     local ok, err = pcall(UpdateLaunchers)
     if not ok then Report(err) end
-    print("|cffffd100Auctionator Price History|r loaded" ..
+    local getMeta = (C_AddOns and C_AddOns.GetAddOnMetadata) or GetAddOnMetadata
+    local version = getMeta and getMeta(ADDON, "Version")
+    print("|cffffd100Auctionator Price History|r " .. (version and ("v" .. version .. " ") or "") .. "loaded" ..
       (ns.AuctionatorReady() and "" or " |cffff5050(Auctionator data not found)|r") .. ". Type /aph to open.")
   elseif event == "AUCTION_HOUSE_SHOW" then
     -- let Blizzard build/show the AH frame first
@@ -1939,14 +3023,21 @@ ev:SetScript("OnEvent", function(self, event, arg1, arg2)
       if dockedToAH then PlaceFrame(true) end
     end
     autoOpened = false
+  elseif event == "AUCTION_HOUSE_AUCTION_CREATED" then
+    local ok, err = pcall(OnAuctionCreated)
+    if not ok then Report(err) end
   elseif event == "COMMODITY_SEARCH_RESULTS_UPDATED" then
+    if CaptureLiveCommodity(arg1) then LiveChanged(arg1) end
     FollowItemID(arg1)
   elseif event == "COMMODITY_PRICE_UPDATED" or event == "COMMODITY_PURCHASE_SUCCEEDED"
       or event == "COMMODITY_PURCHASE_FAILED" or event == "AUCTION_HOUSE_PURCHASE_COMPLETED" then
     local ok, err = pcall(OnPurchaseEvent, event, arg1, arg2)
     if not ok then Report(err) end
   elseif event == "ITEM_SEARCH_RESULTS_UPDATED" then
-    if type(arg1) == "table" then buying.lastItemKey = arg1 end
+    if type(arg1) == "table" then
+      buying.lastItemKey = arg1
+      if CaptureLiveItem(arg1) then LiveChanged(arg1.itemID) end
+    end
     if type(arg1) == "table" and (arg1.battlePetSpeciesID or 0) == 0 then
       FollowItemID(arg1.itemID, arg1.itemLevel)
     end
