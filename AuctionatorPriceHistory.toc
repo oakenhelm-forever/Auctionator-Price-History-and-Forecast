@@ -1,7 +1,7 @@
 ## Interface: 16001
 ## Title: Auctionator Price History
 ## Notes: Price history chart, trend and 7-day forecast from Auctionator's scan data. /aph
-## Author: You
+## Author: Anom
 ## Version: 1.5.0
 ## IconTexture: Interface\AddOns\AuctionatorPriceHistory\Media\Icon
 ## AddonCompartmentFunc: AuctionatorPriceHistory_OnCompartmentClick
