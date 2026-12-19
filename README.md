@@ -1,6 +1,7 @@
 # Auctionator Price History (WoW: Forever)
 
 Charts the price history Auctionator already records from your scans, and adds a trend line and a 7-day forecast.
+
 IMPORTANT: If it wasn't obvious, this is an AI slop-on. And, I think you should know that for full transparency. There was nothing that did a good job of tracking price history and previous buy values, so I wanted a simple tool to do that, which this is. 
 
 ## Install
