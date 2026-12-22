@@ -13,7 +13,8 @@ Price-history charts, forecasts and a profit tracker built on the prices [Auctio
 ## Features
 - **Chart:** daily lowest buyout, 7/14/30/90-day averages, trend line, 7-day forecast (Linear or ARIMA) with a 95% range, supply strip, weekly reset markers and your purchases.
 - **Live prices:** clicking an item at the AH updates the current price, signal and stats from the live listings.
-- **Insights:** buy/sell signal, price rank vs. history, weekday patterns, daily price log.
+- **Stats column:** buy/sell signal plus up to 18 stats you pick, including price rank vs. history, median, all-time low/high and listings vs last week.
+- **Trade Deals tab:** one full AH scan (the game allows one every 15 minutes per account), ranked against each item's 14-day median from Auctionator: up to 100 **trade goods** (herbs, ore, cloth, leather, elemental and other crafting materials) listed 20%+ under their usual price, with estimated resale profit. Auctionator's own Full Scan is picked up too; click a deal to search for it.
 - **Profit tab:** spent, sales, AH cut, deposits and profit, with a cumulative chart, per item and per character.
 - **AH integration:** docks beside the auction house and follows what you view in Auctionator or the standard AH.
 - **Tooltips:** price 7 days ago, trend, forecast, your last buy (optional, or Shift-only).
@@ -28,7 +29,8 @@ Price-history charts, forecasts and a profit tracker built on the prices [Auctio
 | `/aph options` | Settings (also under *Settings → AddOns*) |
 | `/aph auto` · `follow` · `dock` · `tooltip` · `minimap` | Toggle each option |
 | `/aph buys` · `buys clear` | Count or delete recorded purchases |
-| `/aph reset` | Re-centre the window |
+| `/aph size 60-150` | Window size in percent (or drag the bottom-right corner grip; right-click it for 100%) |
+| `/aph reset` | Re-centre the window at normal size |
 
 A keybinding is available under *Key Bindings → AddOns*.
 
@@ -36,7 +38,7 @@ A keybinding is available under *Key Bindings → AddOns*.
 - **Price:** the lowest buyout Auctionator saw that day; history exists only for days that were scanned.
 - **Trend / Linear forecast:** least-squares fit on log price over the selected range, reported as % per week; "weak" means R² < 0.3.
 - **ARIMA:** p ∈ 0–2, q ∈ 0–1, d chosen by a KPSS test, fitted by conditional least squares and selected by AICc; needs 14+ days, otherwise falls back to Linear.
-- **Weekday pattern:** each scan relative to the average of scans within ±3 days, averaged per weekday, so overall trends don't masquerade as weekday effects.
+- **Trade deals:** trade goods listed at least 15% under their 14-day median lowest buyout (5+ days of history), ranked by profit if resold at the median after the 5% AH cut. Other categories, recipes included, are skipped by an instant item-class check before any price work, and your own auctions and deals worth under 1g are left out.
 - **Signal:** "buy" when the price is 10%+ under its 30-day average and in the cheapest 30% of days; "sell" is the reverse.
 - **Profit:** sales minus AH cut, purchases and lost deposits. Sales count when you collect the gold from the mailbox; unsold stock counts as spent.
 

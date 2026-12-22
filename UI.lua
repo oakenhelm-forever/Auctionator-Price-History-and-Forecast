@@ -5,14 +5,15 @@ local GetItemInfo = (C_Item and C_Item.GetItemInfo) or GetItemInfo
 local GetItemIcon = (C_Item and C_Item.GetItemIconByID) or GetItemIcon
 
 local DEFAULTS = {
-  window = 30, tooltip = true, autoOpen = true, follow = true, dock = true, tab = 1,
+  window = 30, tooltip = true, autoOpen = true, follow = true, dock = true, tab = 1, size = 1,
   model = "linear", ma = { [7] = true, [14] = false, [30] = true, [90] = false },
   showPurchases = true, tooltipShift = false, tooltipBuys = true, purchases = {},
   trackerPeriod = 30, trackerView = "overview", ledger = {},
+  dealDisc = 0.20, dealSort = "profit",
   style = { preset = "game", panel = "black", grid = "major", border = false, ticks = true, fill = true,
             points = "none", width = "normal", palette = "classic", font = "game", titles = false,
             legend = "off", band = "shaded", supply = true, reset = true },
-  hiddenStats = {}, trackerChar = nil,
+  hiddenStats = { pctile = true, median = true, allLow = true, allHigh = true, supplyChg = true }, trackerChar = nil,
 }
 local db
 
@@ -38,8 +39,6 @@ local COL = {
   cross    = { 1, 1, 1, 0.35 },
   tagBg    = { 0.13, 0.13, 0.16, 0.95 },
   week     = { 1.00, 0.45, 0.25, 1.0 },
-  cheap    = { 0.25, 0.85, 0.35, 0.85 },
-  pricey   = { 0.95, 0.35, 0.30, 0.85 },
   buy      = { 0.20, 0.90, 1.00, 1.0 },
   buyLine  = { 0.20, 0.90, 1.00, 0.45 },
   supply   = { 0.55, 0.62, 0.75, 0.45 },
@@ -90,8 +89,7 @@ local MARK_TEX = { circle = MEDIA .. "Circle", ring = MEDIA .. "Ring", triangle 
 
 local state = { link = nil, hist = {}, key = nil, extraKeys = nil, dailyOffset = 0 }
 local frame, pages, plot
-local statRows, insightRows
-local weekUI, dailyUI
+local statRows
 local chart = {}
 local points, pointN = {}, 0 -- hover targets, tables reused between redraws
 
@@ -115,6 +113,10 @@ local function EnsureDB()
   if db then return end
   AuctionatorPriceHistoryDB = AuctionatorPriceHistoryDB or {}
   db = AuctionatorPriceHistoryDB
+  if not db.tabsV2 then -- 1.11 removed two tabs: old 4/5 are now 2/3
+    db.tabsV2 = true
+    db.tab = ({ [4] = 2, [5] = 3 })[db.tab or 1] or 1
+  end
   for k, v in pairs(DEFAULTS) do
     if type(v) == "table" then
       if type(db[k]) ~= "table" then db[k] = {} end
@@ -472,6 +474,11 @@ local STAT_DEFS = {
   { "avgChg",    "Week-over-week avg" },
   { "vs30",      "Current vs 30d avg" },
   { "signal",    "Signal" },
+  { "pctile",    "Cheaper than" },
+  { "median",    "Median (all data)" },
+  { "allLow",    "Lowest recorded" },
+  { "allHigh",   "Highest recorded" },
+  { "supplyChg", "Listings vs last week" },
   { "buy",       "Your last buy" },
   { "buyVs",     "Now vs your buy" },
   { "range",     "Range low / high" },
@@ -486,19 +493,21 @@ local STAT_DEFS = {
 local function RangeName(w) return w == 0 and "All" or (w .. "D") end
 
 local statLabels
+local MAX_STAT_ROWS = 18 -- what fits between the button and the footer
 function LayoutStats()
   if not statRows then return end
-  local y = PLOT_TOP - 22
+  local y, shown = PLOT_TOP - 22, 0
   for _, def in ipairs(STAT_DEFS) do
     local key = def[1]
     local lbl, val = statLabels[key], statRows[key]
-    if db.hiddenStats[key] then
+    if db.hiddenStats[key] or shown >= MAX_STAT_ROWS then
       lbl:Hide(); val:Hide()
     else
       lbl:ClearAllPoints(); lbl:SetPoint("TOPLEFT", chart.statsPage, "TOPLEFT", SIDE_X, y)
       val:ClearAllPoints(); val:SetPoint("TOPRIGHT", chart.statsPage, "TOPRIGHT", -18, y)
       lbl:Show(); val:Show()
       y = y - 16
+      shown = shown + 1
     end
   end
 end
@@ -522,9 +531,19 @@ function ToggleStatPicker()
     local title = pk:CreateFontString(nil, "OVERLAY", "GameFontNormal")
     title:SetPoint("TOPLEFT", 12, -10)
     title:SetText("Stats to show")
+    local hint = pk:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+    hint:SetPoint("TOPRIGHT", -28, -12)
     local close = CreateFrame("Button", nil, pk, "UIPanelCloseButton")
     close:SetPoint("TOPRIGHT", 2, 2)
     local checks = {}
+    local function CountShown()
+      local n = 0
+      for _, def in ipairs(STAT_DEFS) do if not db.hiddenStats[def[1]] then n = n + 1 end end
+      return n
+    end
+    local function UpdateHint(full)
+      hint:SetText((full and "|cffff6050" or "") .. CountShown() .. " / " .. MAX_STAT_ROWS .. " rows" .. (full and "|r" or ""))
+    end
     local y = -32
     for _, def in ipairs(STAT_DEFS) do
       local key = def[1]
@@ -539,19 +558,27 @@ function ToggleStatPicker()
       text:SetFontObject("GameFontHighlightSmall")
       text:SetText(def[2])
       cb:SetScript("OnClick", function(self)
-        db.hiddenStats[key] = (not self:GetChecked()) or nil
-        LayoutStats()
+        local on = self:GetChecked()
+        if on and CountShown() >= MAX_STAT_ROWS then -- column is full: untick another one first
+          self:SetChecked(false); UpdateHint(true)
+          return
+        end
+        db.hiddenStats[key] = not on
+        UpdateHint(); LayoutStats()
       end)
       cb.key = key
       checks[#checks + 1] = cb
       y = y - 20
     end
-    local function SyncAll() for _, c in ipairs(checks) do c:SetChecked(not db.hiddenStats[c.key]) end end
-    local function SetAll(hidden)
-      for _, def in ipairs(STAT_DEFS) do db.hiddenStats[def[1]] = hidden or nil end
+    local function SyncAll()
+      for _, c in ipairs(checks) do c:SetChecked(not db.hiddenStats[c.key]) end
+      UpdateHint()
+    end
+    local function SetAll(hidden) -- "All" fills the column from the top
+      for i, def in ipairs(STAT_DEFS) do db.hiddenStats[def[1]] = hidden or i > MAX_STAT_ROWS end
       SyncAll(); LayoutStats()
     end
-    local all = FlatButton(pk, "All", 60)
+    local all = FlatButton(pk, "First " .. MAX_STAT_ROWS, 60)
     all:SetPoint("TOPLEFT", 12, y - 6)
     all:SetScript("OnClick", function() SetAll(false) end)
     local none = FlatButton(pk, "None", 60)
@@ -594,8 +621,15 @@ local function UpdateStats(s, ins, winAvg)
   v.avg7 = s.avg7 and ns.Money(s.avg7)
   v.avgChg = s.avgWeekChange and ns.Pct(s.avgWeekChange)
   if ins then
-    local _, vs30, sig, sigCol = ns.PriceStanding(ins, cur)
+    local pct, vs30, sig, sigCol = ns.PriceStanding(ins, cur)
     v.vs30 = vs30 and ns.Pct(vs30, true)
+    if pct then v.pctile = string.format("%.0f%% of days", (1 - pct) * 100) end
+    v.median = ins.median and ns.Money(ins.median)
+    if ins.allLow then
+      v.allLow = ns.Money(ins.allLow.low) .. " |cff808080" .. ns.DayLabel(ins.allLow.day) .. "|r"
+      v.allHigh = ns.Money(ins.allHigh.low) .. " |cff808080" .. ns.DayLabel(ins.allHigh.day) .. "|r"
+    end
+    v.supplyChg = ins.supplyChg and ns.Pct(ins.supplyChg)
     v.signal = sig and ("|c" .. sigCol .. sig .. (liveP and " |cff40ff40(live)|r" or "") .. "|r")
   end
   local buys = GetBuys(state.link)
@@ -831,14 +865,14 @@ local function RedrawChart()
     local ok, secs = pcall(C_DateAndTime.GetSecondsUntilWeeklyReset)
     if ok and type(secs) == "number" then
       local nextReset = time() + secs
-      local rc = { 0.72, 0.62, 1.00, 0.40 }
+      local rc = { 0.72, 0.62, 1.00, 0.28 }
       local labeled = false
       chart.resetShown = false
       for k = 0, 60 do
         local d = (nextReset - k * 604800 - ns.ScanDay0()) / ns.DAY
         if d < xMin then break end
         if d <= xMax then
-          Dashed(X(d), base, X(d), PLOT_H, rc, 1, -2, 2, 3)
+          Line(X(d), base, X(d), PLOT_H, rc, 1, -2) -- one faint solid line instead of ~40 dashes
           chart.resetShown = true
           if not labeled then
             Label("reset", "TOPLEFT", "BOTTOMLEFT", X(d) + 3, PLOT_H - 16, rc[1], rc[2], rc[3])
@@ -860,20 +894,20 @@ local function RedrawChart()
 
   -- range-average reference line
   local ay = Y(winAvg)
-  Dashed(0, ay, X(lastData), ay, COL.avgLine, 1, -2, 4, 4)
+  Dashed(0, ay, X(lastData), ay, COL.avgLine, 1, -2, 8, 5)
 
   -- area under the price line
   if st.fill and #visible > 1 then
     local seg = 1
     local xStart, xEnd = math.floor(X(visible[1].day)), math.floor(X(visible[#visible].day))
-    for px = xStart, xEnd - 1, 3 do
-      local mid = px + 1.5
+    for px = xStart, xEnd - 1, 4 do
+      local mid = px + 2
       while seg < #visible - 1 and X(visible[seg + 1].day) < mid do seg = seg + 1 end
       local a, b = visible[seg], visible[seg + 1]
       local x1, x2 = X(a.day), X(b.day)
       local t = math.max(0, math.min(1, (mid - x1) / math.max(x2 - x1, 0.001)))
       local top = Y(a.low + (b.low - a.low) * t)
-      GradRect(px, base, math.min(3, xEnd - px), top - base, COL.area, 0.22)
+      GradRect(px, base, math.min(4, xEnd - px), top - base, COL.area, 0.22)
     end
   end
 
@@ -976,7 +1010,7 @@ local function RedrawChart()
     end
     local last = buys[#buys]
     local ly = Y(last.u)
-    Dashed(0, ly, PLOT_W, ly, COL.buyLine, 1, -1, 7, 3)
+    Dashed(0, ly, PLOT_W, ly, COL.buyLine, 1, -1, 10, 5)
     local lastD = BuyDay(last)
     local text = "your buy " .. ns.MoneyTag(last.u) .. (lastD < xMin and ("  (" .. date("%b %d", last.t) .. ")") or "")
     Label(text, "BOTTOMLEFT", "BOTTOMLEFT", 4, math.min(ly + 2, PLOT_H - 12), COL.buy[1], COL.buy[2], COL.buy[3])
@@ -990,7 +1024,7 @@ local function RedrawChart()
     Rect(px - 2, py - 2, 4, 4, COL.plotBg, "OVERLAY", 2)
   end
   if px < PLOT_W - 2 then
-    Dashed(px + 5, py, PLOT_W, py, { COL.price[1], COL.price[2], COL.price[3], 0.30 }, 1, -1, 2, 3)
+    Dashed(px + 5, py, PLOT_W, py, { COL.price[1], COL.price[2], COL.price[3], 0.30 }, 1, -1, 3, 4)
   end
   local liveP = LivePrice(ns.ItemIDFromLink(state.link or ""))
   if liveP then
@@ -1282,275 +1316,6 @@ end
 function RedrawChartSafe()
   local ok, err = pcall(RedrawChart)
   if not ok then Report(err) end
-end
-
----------------------------------------------------------------------------
--- Tab 2: price by weekday + insights
----------------------------------------------------------------------------
-local WK_W, WK_H = 440, 210
-local WEEK_ORDER = { 1, 2, 3, 4, 5, 6, 0 } -- Mon..Sun
-
-local INSIGHT_DEFS = {
-  { "-",        "Weekday pattern" },
-  { "cheapest", "Cheapest day" },
-  { "priciest", "Priciest day" },
-  { "swing",    "Weekday swing" },
-  { "conf",     "Pattern confidence" },
-  { "weeks",    "Weeks of data" },
-  { "-",        "Current price" },
-  { "pctile",   "Cheaper than" },
-  { "vs30",     "vs 30-day avg" },
-  { "signal",   "Signal" },
-  { "median",   "Median (all data)" },
-  { "allLow",   "Lowest recorded" },
-  { "allHigh",  "Highest recorded" },
-  { "-",        "Supply" },
-  { "supply7",  "Avg listed this week" },
-  { "supplyChg","vs last week" },
-}
-
-local function BuildWeekPage(page)
-  weekUI = { cols = {} }
-  local canvas = CreateFrame("Frame", nil, page)
-  canvas:SetSize(WK_W, WK_H)
-  canvas:SetPoint("TOPLEFT", page, "TOPLEFT", 40, CONTENT_TOP - 8)
-  local bg = canvas:CreateTexture(nil, "BACKGROUND", nil, -8)
-  bg:SetAllPoints()
-  bg:SetColorTexture(0, 0, 0, 0.35)
-  weekUI.canvas = canvas
-
-  local title = page:CreateFontString(nil, "OVERLAY", "GameFontNormal")
-  title:SetPoint("BOTTOMLEFT", canvas, "TOPLEFT", 0, 6)
-  title:SetText("Price by weekday  |cff999999(vs. the surrounding week)|r")
-
-  local zero = canvas:CreateTexture(nil, "ARTWORK")
-  zero:SetColorTexture(1, 1, 1, 0.35)
-  zero:SetSize(WK_W, 1)
-  zero:SetPoint("LEFT", canvas, "BOTTOMLEFT", 0, WK_H / 2)
-
-  local colW = WK_W / 7
-  for i, w in ipairs(WEEK_ORDER) do
-    local cx = (i - 0.5) * colW
-    local c = { weekday = w }
-    c.bar = canvas:CreateTexture(nil, "ARTWORK", nil, 1)
-    c.bar:SetWidth(colW * 0.6)
-    c.pct = canvas:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    c.name = page:CreateFontString(nil, "OVERLAY", "GameFontNormal")
-    c.name:SetPoint("TOP", canvas, "BOTTOMLEFT", cx, -6)
-    c.name:SetText(ns.WEEKDAYS[w])
-    c.avg = page:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    c.avg:SetPoint("TOP", c.name, "BOTTOM", 0, -2)
-    c.n = page:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
-    c.n:SetPoint("TOP", c.avg, "BOTTOM", 0, -2)
-    c.cx = cx
-    -- hover target over the whole column
-    local hit = CreateFrame("Frame", nil, canvas)
-    hit:SetSize(colW, WK_H)
-    hit:SetPoint("BOTTOMLEFT", canvas, "BOTTOMLEFT", (i - 1) * colW, 0)
-    hit:EnableMouse(true)
-    hit:SetScript("OnEnter", function(self)
-      local d = c.data
-      if not d then return end
-      GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
-      GameTooltip:AddLine(ns.WEEKDAYS_LONG[w], 1, 1, 1)
-      if d.n == 0 then
-        GameTooltip:AddLine("No scans on this weekday yet.", 0.7, 0.7, 0.7)
-      else
-        GameTooltip:AddDoubleLine("vs surrounding week", ns.Pct(d.pct, true), 0.8, 0.8, 0.8)
-        GameTooltip:AddDoubleLine("Avg lowest buyout", ns.Money(d.avgPrice), 0.8, 0.8, 0.8)
-        if d.avgAvail then GameTooltip:AddDoubleLine("Avg listed", string.format("%.0f", d.avgAvail), 0.8, 0.8, 0.8, 1, 1, 1) end
-        GameTooltip:AddDoubleLine("Days sampled", tostring(d.n), 0.8, 0.8, 0.8, 1, 1, 1)
-      end
-      GameTooltip:Show()
-    end)
-    hit:SetScript("OnLeave", function() GameTooltip:Hide() end)
-    weekUI.cols[i] = c
-  end
-
-  weekUI.note = page:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
-  weekUI.note:SetPoint("TOPLEFT", canvas, "BOTTOMLEFT", 0, -54)
-  weekUI.note:SetWidth(WK_W)
-  weekUI.note:SetJustifyH("LEFT")
-  weekUI.note:SetText("Each scan is compared with the average of scans within 3 days of it, so an overall rise or fall " ..
-    "doesn't show up as a weekday effect. Green = cheaper than usual (buy), red = pricier (sell). Hover a day for details.")
-
-  weekUI.empty = canvas:CreateFontString(nil, "OVERLAY", "GameFontNormal")
-  weekUI.empty:SetPoint("CENTER")
-  weekUI.empty:SetText("Need at least 5 scanned days across 2+ weekdays.")
-
-  insightRows = BuildRows(page, INSIGHT_DEFS, -70, 16)
-end
-
-local function RedrawWeek()
-  local hist = state.hist
-  local prof = ns.WeekdayProfile(hist)
-  local ins = ns.Insights(hist)
-  local v = {}
-
-  local maxAbs = 0.02
-  if prof then
-    for w = 0, 6 do
-      local d = prof.days[w]
-      if d.pct then maxAbs = math.max(maxAbs, math.abs(d.pct)) end
-    end
-  end
-  local half = WK_H / 2 - 18
-  for _, c in ipairs(weekUI.cols) do
-    local d = prof and prof.days[c.weekday]
-    c.data = d
-    c.bar:ClearAllPoints()
-    if d and d.pct then
-      local h = math.max(1, math.abs(d.pct) / maxAbs * half)
-      local col = d.pct < 0 and COL.cheap or COL.pricey
-      c.bar:SetColorTexture(col[1], col[2], col[3], col[4])
-      c.bar:SetHeight(h)
-      c.pct:ClearAllPoints()
-      if d.pct >= 0 then
-        c.bar:SetPoint("BOTTOM", weekUI.canvas, "BOTTOMLEFT", c.cx, WK_H / 2)
-        c.pct:SetPoint("BOTTOM", c.bar, "TOP", 0, 2)
-      else
-        c.bar:SetPoint("TOP", weekUI.canvas, "BOTTOMLEFT", c.cx, WK_H / 2)
-        c.pct:SetPoint("TOP", c.bar, "BOTTOM", 0, -2)
-      end
-      c.bar:Show()
-      c.pct:SetText(ns.Pct(d.pct, true))
-      c.pct:Show()
-      c.avg:SetText(ns.MoneyShort(d.avgPrice))
-      c.n:SetText(d.n .. (d.n == 1 and " day" or " days"))
-    else
-      c.bar:Hide(); c.pct:Hide()
-      c.avg:SetText("|cff808080-|r")
-      c.n:SetText("0 days")
-    end
-    local isCheap = prof and prof.cheapest == d
-    local isPricey = prof and prof.priciest == d
-    if isCheap then c.name:SetTextColor(0.3, 1, 0.4)
-    elseif isPricey then c.name:SetTextColor(1, 0.4, 0.35)
-    else c.name:SetTextColor(1, 0.82, 0) end
-  end
-  weekUI.empty:SetShown(prof == nil)
-
-  if prof then
-    v.cheapest = "|cff40ff40" .. ns.WEEKDAYS_LONG[prof.cheapest.weekday] .. "|r " .. ns.Pct(prof.cheapest.pct, true)
-    v.priciest = "|cffff6050" .. ns.WEEKDAYS_LONG[prof.priciest.weekday] .. "|r " .. ns.Pct(prof.priciest.pct, true)
-    v.swing = string.format("%.1f%%", prof.swing * 100)
-    local cc = prof.confidence == "good" and "|cff40ff40" or prof.confidence == "rough" and "|cffffd100" or "|cffff9933"
-    v.conf = cc .. prof.confidence .. "|r"
-    v.weeks = string.format("%.1f", prof.weeks)
-  end
-  if ins then
-    local liveP = LivePrice(ns.ItemIDFromLink(state.link or ""))
-    local pct, vs30, sig, sigCol = ns.PriceStanding(ins, liveP or ins.current)
-    ins = setmetatable({ percentile = pct, vs30 = vs30, signal = sig, signalColor = sigCol }, { __index = ins })
-    if ins.percentile then
-      v.pctile = string.format("%.0f%% of days", (1 - ins.percentile) * 100) .. (liveP and " |cff40ff40(live)|r" or "")
-    end
-    v.vs30 = ins.vs30 and ns.Pct(ins.vs30, true)
-    v.signal = ins.signal and ("|c" .. ins.signalColor .. ins.signal .. "|r")
-    v.median = ns.Money(ins.median)
-    v.allLow = ns.Money(ins.allLow.low) .. " |cff808080" .. ns.DayLabel(ins.allLow.day) .. "|r"
-    v.allHigh = ns.Money(ins.allHigh.low) .. " |cff808080" .. ns.DayLabel(ins.allHigh.day) .. "|r"
-    v.supply7 = ins.supply7 and string.format("%.0f", ins.supply7)
-    v.supplyChg = ins.supplyChg and ns.Pct(ins.supplyChg)
-  end
-  SetRows(insightRows, v)
-end
-
----------------------------------------------------------------------------
--- Tab 3: daily price log
----------------------------------------------------------------------------
-local DAILY_ROWS = 16
-local DAILY_COLS = {
-  { "Date", 104, "LEFT" }, { "Day", 44, "LEFT" }, { "Lowest buyout", 118, "RIGHT" },
-  { "Highest seen", 118, "RIGHT" }, { "Listed", 64, "RIGHT" }, { "Day change", 96, "RIGHT" },
-  { "vs 7d avg", 96, "RIGHT" },
-}
-
-local RedrawDaily
-
-local function BuildDailyPage(page)
-  dailyUI = { rows = {} }
-  local total = 0
-  for _, c in ipairs(DAILY_COLS) do total = total + c[2] end
-  local x0 = math.floor((FRAME_W - total) / 2)
-  local top = CONTENT_TOP + 14
-
-  local x = x0
-  for _, c in ipairs(DAILY_COLS) do
-    local h = page:CreateFontString(nil, "OVERLAY", "GameFontNormal")
-    h:SetPoint("TOPLEFT", page, "TOPLEFT", x, top)
-    h:SetWidth(c[2]); h:SetJustifyH(c[3]); h:SetText(c[1])
-    x = x + c[2]
-  end
-  local rule = page:CreateTexture(nil, "ARTWORK")
-  rule:SetColorTexture(1, 0.82, 0, 0.4)
-  rule:SetSize(total, 1)
-  rule:SetPoint("TOPLEFT", page, "TOPLEFT", x0, top - 18)
-
-  for r = 1, DAILY_ROWS do
-    local y = top - 22 - (r - 1) * 17
-    local row = { cells = {} }
-    if r % 2 == 0 then
-      local stripe = page:CreateTexture(nil, "BACKGROUND", nil, 1)
-      stripe:SetColorTexture(1, 1, 1, 0.04)
-      stripe:SetSize(total + 8, 17)
-      stripe:SetPoint("TOPLEFT", page, "TOPLEFT", x0 - 4, y + 2)
-    end
-    x = x0
-    for ci, c in ipairs(DAILY_COLS) do
-      local fs = page:CreateFontString(nil, "OVERLAY", ci <= 2 and "GameFontHighlightSmall" or "GameFontHighlight")
-      fs:SetPoint("TOPLEFT", page, "TOPLEFT", x, y)
-      fs:SetWidth(c[2]); fs:SetJustifyH(c[3])
-      row.cells[ci] = fs
-      x = x + c[2]
-    end
-    dailyUI.rows[r] = row
-  end
-
-  dailyUI.footer = page:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
-  dailyUI.footer:SetPoint("TOPLEFT", page, "TOPLEFT", x0, top - 22 - DAILY_ROWS * 17 - 4)
-
-  page:EnableMouseWheel(true)
-  page:SetScript("OnMouseWheel", function(_, delta)
-    state.dailyOffset = state.dailyOffset - delta * 3
-    RedrawDaily()
-  end)
-end
-
-function RedrawDaily()
-  local hist = state.hist
-  local n = #hist
-  local ma = ns.MovingAverage(hist)
-  local maxOffset = math.max(0, n - DAILY_ROWS)
-  state.dailyOffset = math.max(0, math.min(state.dailyOffset, maxOffset))
-
-  for r = 1, DAILY_ROWS do
-    local idx = n - state.dailyOffset - (r - 1) -- newest first
-    local cells = dailyUI.rows[r].cells
-    local e = hist[idx]
-    if e then
-      local prev = hist[idx - 1]
-      cells[1]:SetText(ns.DayLabel(e.day, "%b %d, %Y"))
-      cells[2]:SetText(ns.WEEKDAYS[ns.Weekday(e.day)])
-      cells[3]:SetText(ns.Money(e.low))
-      cells[4]:SetText(ns.Money(e.high))
-      cells[5]:SetText(e.available and tostring(e.available) or "|cff808080-|r")
-      if prev then
-        local gap = e.day - prev.day
-        cells[6]:SetText(ns.Pct((e.low - prev.low) / prev.low) .. (gap > 1 and ("|cff808080 (" .. gap .. "d)|r") or ""))
-      else
-        cells[6]:SetText("|cff808080-|r")
-      end
-      cells[7]:SetText(ma[idx] and ns.Pct((e.low - ma[idx]) / ma[idx], true) or "|cff808080-|r")
-      for _, c in ipairs(cells) do c:Show() end
-    else
-      for _, c in ipairs(cells) do c:Hide() end
-    end
-  end
-  local first = n > 0 and (state.dailyOffset + 1) or 0
-  local last = math.min(n, state.dailyOffset + DAILY_ROWS)
-  dailyUI.footer:SetText(string.format("Showing %d-%d of %d scanned days, newest first%s", first, last, n,
-    n > DAILY_ROWS and ". Scroll with the mouse wheel." or "."))
 end
 
 ---------------------------------------------------------------------------
@@ -2144,12 +1909,384 @@ function RedrawTracker()
 end
 
 ---------------------------------------------------------------------------
+-- Tab 5: deals from a full auction house scan
+--   A listing is a deal when it's at least 15% under the item's 14-day median
+--   lowest buyout (Auctionator history, 4+ days). Auctions are read in small
+--   batches over several frames so big auction houses don't stall the game.
+---------------------------------------------------------------------------
+local RedrawDeals, BuildDealsPage, OnReplicateUpdate
+do
+  local SCAN_COOLDOWN = 15 * 60      -- the game allows one full scan per 15 min per account
+  local DEAL_CUT = 0.15              -- listings at least this far below the median count
+  local DEAL_MIN_PROFIT = 10000      -- ignore deals worth less than 1 gold in total
+  local DEAL_BATCH = 2500            -- auctions read per frame
+  local DEAL_ROWS, DEAL_KEEP = 18, 100
+  -- herbs, ore, cloth, leather, elemental... prices that are steadier than gear or consumables
+  local TRADE_GOODS = (Enum and Enum.ItemClass and Enum.ItemClass.Tradegoods) or 7
+  local RECIPE = (Enum and Enum.ItemClass and Enum.ItemClass.Recipe) or 9
+  local getInstant = (C_Item and C_Item.GetItemInfoInstant) or GetItemInfoInstant
+  -- recipe items by name, in case a client files one under trade goods
+  local RECIPE_PREFIX = { "Recipe:", "Pattern:", "Plans:", "Formula:", "Schematic:", "Design:", "Manual:", "Technique:" }
+  local goodCache = {} -- itemID -> true/false; item classes never change
+  local function IsTradeGood(itemID)
+    local ok = goodCache[itemID]
+    if ok ~= nil then return ok end
+    ok = true -- no lookup available: don't filter
+    if getInstant then
+      local _, _, _, _, _, classID = getInstant(itemID)
+      ok = classID == TRADE_GOODS and classID ~= RECIPE
+    end
+    if ok then
+      local name = GetItemInfo(itemID)
+      if name then
+        for _, pre in ipairs(RECIPE_PREFIX) do
+          if name:sub(1, #pre) == pre then ok = false; break end
+        end
+      else
+        goodCache[itemID] = nil -- name not loaded yet: check again next time
+        return true
+      end
+    end
+    goodCache[itemID] = ok
+    return ok
+  end
+  local dealsUI
+  local deals = { state = "idle" }   -- idle | waiting | processing
+  local dealProc = CreateFrame("Frame")
+  dealProc:Hide()
+  local refCache, dealAgg            -- only alive while a scan is being read
+
+  local function AHOpen()
+    local ah = AuctionHouseFrame or AuctionFrame
+    return ah and ah:IsShown()
+  end
+
+  local function CooldownLeft()
+    return math.max(0, (db.lastFullScan or 0) + SCAN_COOLDOWN - time())
+  end
+
+  
+  local function FinishDeals()
+    local all = {}
+    for _, a in pairs(dealAgg) do
+      if a.profit >= DEAL_MIN_PROFIT then
+        a.disc = 1 - a.unit / a.ref
+        all[#all + 1] = a
+      end
+    end
+    -- keep the top 100 by profit and the top 100 by discount (they overlap a lot)
+    local keep, seen = {}, {}
+    local function take(cmp)
+      table.sort(all, cmp)
+      for i = 1, math.min(#all, DEAL_KEEP) do
+        local a = all[i]
+        if not seen[a.id] then
+          seen[a.id] = true
+          keep[#keep + 1] = { a.id, math.floor(a.unit + 0.5), a.qty, math.floor(a.ref + 0.5), math.floor(a.profit + 0.5) }
+        end
+      end
+    end
+    take(function(x, y) return x.profit > y.profit end)
+    take(function(x, y) return x.disc > y.disc end)
+    db.lastDeals = { t = time(), n = deals.total, rows = keep, src = deals.source }
+    refCache, dealAgg = nil, nil -- drop the scan-sized tables
+    deals.state = "idle"
+    -- ask the game to load names/icons for the items we'll show
+    if C_Item and C_Item.RequestLoadItemDataByID then
+      for _, r in ipairs(keep) do pcall(C_Item.RequestLoadItemDataByID, r[1]) end
+    end
+    if RedrawDeals and dealsUI and dealsUI.page:IsVisible() then
+      RedrawDeals()
+      C_Timer.After(1.5, function() if dealsUI.page:IsVisible() then RedrawDeals() end end)
+    end
+  end
+
+  local function StartReading(source)
+    local AH = C_AuctionHouse
+    local ok, total = pcall(AH.GetNumReplicateItems)
+    if not ok or not total or total == 0 then deals.state = "idle"; return end
+    deals.state, deals.source, deals.total, deals.idx = "processing", source, total, 0
+    deals.today = ns.Today()
+    db.lastFullScan = time()
+    refCache, dealAgg = {}, {}
+    deals.me = UnitName and UnitName("player")
+    dealProc:Show()
+  end
+
+  dealProc:SetScript("OnUpdate", function(self)
+    local get = C_AuctionHouse.GetReplicateItemInfo
+    local stop = math.min(deals.total, deals.idx + DEAL_BATCH)
+    local me = deals.me
+    local clock = debugprofilestop
+    local t0 = clock and clock()
+    for i = deals.idx, stop - 1 do -- indices run from 0 to total-1
+      -- stay within ~4 ms per frame so reading never causes a stutter
+      if t0 and i % 200 == 0 and i > deals.idx and clock() - t0 > 4 then stop = i; break end
+      local _, _, count, _, _, _, _, _, _, buyout, _, _, _, owner, _, _, itemID = get(i)
+      if itemID and buyout and buyout > 0 and count and count > 0 and (not owner or owner ~= me) then
+        local ref = refCache[itemID]
+        if ref == nil then
+          -- trade goods only: the item's class comes instantly from its ID (no server request),
+          -- so every other auction is dropped before any price work is done
+          ref = IsTradeGood(itemID) and (ns.DealReference(itemID, deals.today) or false) or false
+          refCache[itemID] = ref
+        end
+        if ref then
+          local unit = buyout / count
+          if unit <= ref * (1 - DEAL_CUT) then
+            local a = dealAgg[itemID]
+            if not a then
+              a = { id = itemID, unit = unit, qty = 0, profit = 0, ref = ref }
+              dealAgg[itemID] = a
+            end
+            if unit < a.unit then a.unit = unit end
+            a.qty = a.qty + count
+            a.profit = a.profit + (ref * 0.95 - unit) * count
+          end
+        end
+      end
+    end
+    deals.idx = stop
+    if stop >= deals.total then
+      self:Hide()
+      local ok, err = pcall(FinishDeals)
+      if not ok then deals.state = "idle"; Report(err) end
+    end
+  end)
+
+  local function RequestScan()
+    if deals.state ~= "idle" then return end
+    if not AHOpen() then print("|cffffd100Price History:|r open the auction house to scan.") return end
+    local left = CooldownLeft()
+    if left > 0 then
+      print(string.format("|cffffd100Price History:|r the auction house allows one full scan every 15 minutes; %d:%02d left.",
+        math.floor(left / 60), left % 60))
+      return
+    end
+    local ok = pcall(C_AuctionHouse.ReplicateItems)
+    if not ok then print("|cffffd100Price History:|r this client can't run a full scan.") return end
+    deals.state, deals.requestedAt = "waiting", GetTime()
+    C_Timer.After(30, function()
+      if deals.state == "waiting" and GetTime() - deals.requestedAt >= 29 then
+        deals.state = "idle"
+        deals.message = "The auction house didn't return a scan. It allows one full scan every 15 minutes per account " ..
+          "(Auctionator's Full Scan counts too); try again later."
+        if RedrawDeals and dealsUI and dealsUI.page:IsVisible() then RedrawDeals() end
+      end
+    end)
+    if RedrawDeals then RedrawDeals() end
+  end
+
+  -- the full-scan results arrived: ours, or someone else's (e.g. Auctionator's Full Scan button)
+  local externalPending = false
+  function OnReplicateUpdate()
+    if deals.state == "waiting" then
+      deals.message = nil
+      StartReading("you")
+    elseif deals.state == "idle" and not externalPending and time() - (db.lastFullScan or 0) > 120 and AHOpen() then
+      externalPending = true
+      C_Timer.After(3, function() -- let the other scanner get going first
+        externalPending = false
+        if deals.state == "idle" and time() - (db.lastFullScan or 0) > 120 then StartReading("Auctionator") end
+      end)
+    end
+  end
+
+  local function OpenDeal(id)
+    local name, link = GetItemInfo(id)
+    link = link or ("item:" .. id)
+    SetItem(link)
+    -- if Auctionator offers it, search for the item so you can buy it there
+    local api = Auctionator and Auctionator.API and Auctionator.API.v1
+    if name and AHOpen() and api and api.MultiSearchExact then
+      pcall(api.MultiSearchExact, "AuctionatorPriceHistory", { name })
+    end
+  end
+
+  function BuildDealsPage(page)
+    dealsUI = { page = page, discButtons = {}, sortButtons = {} }
+    local scan = CreateFrame("Button", nil, page, "UIPanelButtonTemplate")
+    scan:SetSize(160, 22)
+    scan:SetPoint("TOPLEFT", page, "TOPLEFT", 18, -66)
+    scan:SetText("Scan auction house")
+    scan:SetScript("OnClick", RequestScan)
+    dealsUI.scan = scan
+    dealsUI.status = page:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    dealsUI.status:SetPoint("LEFT", scan, "RIGHT", 10, 0)
+    dealsUI.status:SetWidth(250)
+    dealsUI.status:SetJustifyH("LEFT")
+
+    -- built right-to-left from the window's right edge, so the row can never run off the window
+    local prev
+    local function Place(w, gap)
+      if prev then w:SetPoint("RIGHT", prev, "LEFT", -gap, 0)
+      else w:SetPoint("TOPRIGHT", page, "TOPRIGHT", -18, -68) end
+      prev = w
+    end
+    local sorts = { { "profit", "Profit" }, { "disc", "Discount" } }
+    for i = #sorts, 1, -1 do
+      local v = sorts[i]
+      local b = FlatButton(page, v[2], 56)
+      Place(b, 2)
+      b.sort = v[1]
+      b:SetScript("OnClick", function() db.dealSort = v[1]; dealsUI.offset = 0; RedrawDeals() end)
+      dealsUI.sortButtons[i] = b
+    end
+    local cap2 = page:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+    cap2:SetText("SORT")
+    Place(cap2, 6)
+    local discs = { 0.20, 0.35, 0.50 }
+    for i = #discs, 1, -1 do
+      local d = discs[i]
+      local b = FlatButton(page, math.floor(d * 100) .. "%+", 40)
+      Place(b, i == #discs and 12 or 2)
+      b.disc = d
+      b:SetScript("OnClick", function() db.dealDisc = d; dealsUI.offset = 0; RedrawDeals() end)
+      dealsUI.discButtons[i] = b
+    end
+    local cap = page:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+    cap:SetText("BELOW MEDIAN")
+    Place(cap, 6)
+    -- the status text gets whatever room is left between the scan button and the controls
+    dealsUI.status:SetWidth(0)
+    dealsUI.status:SetPoint("RIGHT", cap, "LEFT", -8, 0)
+    if dealsUI.status.SetWordWrap then dealsUI.status:SetWordWrap(false) end
+
+    local cols = { { "Item", 236, "LEFT" }, { "Qty", 54, "RIGHT" }, { "Price each", 104, "RIGHT" },
+                   { "Usual (14d)", 104, "RIGHT" }, { "Below", 64, "RIGHT" }, { "Est. profit", 116, "RIGHT" } }
+    dealsUI.rows, dealsUI.footer = TrackerTable(page, -98, cols, DEAL_ROWS)
+    for _, row in ipairs(dealsUI.rows) do
+      row:SetScript("OnClick", function(self) if self.deal then OpenDeal(self.deal[1]) end end)
+      row:SetScript("OnEnter", function(self)
+        local r = self.deal
+        if not r then return end
+        GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+        local _, link = GetItemInfo(r[1])
+        if link and GameTooltip.SetHyperlink then
+          GameTooltip:SetHyperlink(link)
+        else
+          GameTooltip:AddLine(self.cells[1]:GetText() or "", 1, 1, 1)
+        end
+        GameTooltip:AddLine(" ")
+        GameTooltip:AddDoubleLine("Cheapest listing", ns.Money(r[2]), 0.8, 0.8, 0.8)
+        GameTooltip:AddDoubleLine("14-day median", ns.Money(r[4]), 0.8, 0.8, 0.8)
+        GameTooltip:AddDoubleLine("Listed 15%+ below median", tostring(r[3]), 0.8, 0.8, 0.8, 1, 1, 1)
+        GameTooltip:AddDoubleLine("Est. profit if resold at median", ns.Money(r[5]), 0.4, 1, 0.4)
+        GameTooltip:AddLine("After the 5% AH cut, before deposits. Prices may have changed since the scan.", 0.5, 0.5, 0.5, true)
+        GameTooltip:AddLine("Click to open its chart" .. (AHOpen() and " and search for it." or "."), 0.5, 0.5, 0.5)
+        GameTooltip:Show()
+      end)
+      row:SetScript("OnLeave", function() GameTooltip:Hide() end)
+    end
+    dealsUI.empty = page:CreateFontString(nil, "OVERLAY", "GameFontDisable")
+    dealsUI.empty:SetPoint("TOPLEFT", page, "TOPLEFT", 22, -124)
+    dealsUI.empty:SetWidth(700)
+    dealsUI.empty:SetJustifyH("LEFT")
+    page:EnableMouseWheel(true)
+    page:SetScript("OnMouseWheel", function(_, delta)
+      dealsUI.offset = (dealsUI.offset or 0) - delta * 3
+      RedrawDeals()
+    end)
+    -- keep the status line ticking while the tab is open (1 s)
+    local acc = 0
+    page:SetScript("OnUpdate", function(_, dt)
+      acc = acc + (dt or 0)
+      if acc >= (deals.state == "processing" and 0.2 or 1) then acc = 0; dealsUI.UpdateStatus() end
+    end)
+    function dealsUI.UpdateStatus()
+      local left = CooldownLeft()
+      local text
+      if deals.state == "waiting" then
+        text = "Waiting for the auction house..."
+      elseif deals.state == "processing" then
+        text = string.format("Reading auctions... %d%%", math.floor(deals.idx / math.max(deals.total, 1) * 100))
+      elseif left > 0 then
+        text = string.format("Next scan in %d:%02d", math.floor(left / 60), left % 60)
+      elseif AHOpen() then
+        text = "|cff40ff40Ready to scan|r"
+      else
+        text = "|cff999999Open the auction house to scan|r"
+      end
+      if text ~= dealsUI.lastStatus then dealsUI.lastStatus = text; dealsUI.status:SetText(text) end
+      local can = deals.state == "idle" and left == 0 and AHOpen()
+      if can ~= dealsUI.lastCan then
+        dealsUI.lastCan = can
+        if can then dealsUI.scan:Enable() else dealsUI.scan:Disable() end
+      end
+    end
+  end
+
+  function RedrawDeals()
+    if not dealsUI then return end
+    dealsUI.UpdateStatus()
+    local minDisc, sortKey = db.dealDisc or 0.20, db.dealSort or "profit"
+    for _, b in ipairs(dealsUI.discButtons) do b:SetActive(b.disc == minDisc) end
+    for _, b in ipairs(dealsUI.sortButtons) do b:SetActive(b.sort == sortKey) end
+    local last = db.lastDeals
+    local list = {}
+    if last and last.rows then
+      for _, r in ipairs(last.rows) do
+        -- re-checked here too, so a list saved by an older version drops its non-trade goods
+        if 1 - r[2] / r[4] >= minDisc - 1e-9 and IsTradeGood(r[1]) then list[#list + 1] = r end
+      end
+      if sortKey == "disc" then
+        table.sort(list, function(a, b) return (1 - a[2] / a[4]) > (1 - b[2] / b[4]) end)
+      else
+        table.sort(list, function(a, b) return a[5] > b[5] end)
+      end
+      for i = #list, DEAL_KEEP + 1, -1 do list[i] = nil end
+    end
+    local n = #list
+    dealsUI.offset = math.max(0, math.min(dealsUI.offset or 0, math.max(0, n - DEAL_ROWS)))
+    for i = 1, DEAL_ROWS do
+      local row, r = dealsUI.rows[i], list[dealsUI.offset + i]
+      if r then
+        local c = row.cells
+        c[1]:SetText((ItemLabel(r[1])))
+        c[2]:SetText(tostring(r[3]))
+        c[3]:SetText(ns.Money(r[2]))
+        c[4]:SetText(ns.Money(r[4]))
+        c[5]:SetText(string.format("|cff40ff40%d%%|r", math.floor((1 - r[2] / r[4]) * 100 + 0.5)))
+        c[6]:SetText(ns.Money(r[5]))
+        row.deal = r
+        row:Show()
+      else
+        row.deal = nil
+        row:Hide()
+      end
+    end
+    local msg
+    if deals.message then
+      msg = deals.message
+    elseif not last then
+      msg = "No scan yet. Open the auction house and press Scan (or use Auctionator's Full Scan). Deals are trade goods " ..
+        "(herbs, ore, cloth, leather, elemental and other crafting materials) listed at least 20% under their 14-day " ..
+        "median price from Auctionator's history; items need 5+ days of history."
+    elseif n == 0 then
+      msg = "No trade goods at this discount in the last scan. Try a lower threshold or scan again later."
+    end
+    dealsUI.empty:SetText(msg or "")
+    dealsUI.empty:SetShown(msg ~= nil)
+    if last then
+      local ago = time() - last.t
+      dealsUI.footer:SetText(string.format("Top %d trade goods from %s auctions scanned %s%s. Estimated profit = resell at the 14-day " ..
+        "median after the 5%% AH cut, before deposits.%s", n, last.n or "?",
+        ago < 3600 and (math.floor(ago / 60) .. " min ago") or date("%b %d %H:%M", last.t),
+        last.src == "Auctionator" and " (from Auctionator's scan)" or "",
+        n > DEAL_ROWS and " Scroll for more." or ""))
+    else
+      dealsUI.footer:SetText("")
+    end
+  end
+end
+
+---------------------------------------------------------------------------
 -- Refresh / item loading
 ---------------------------------------------------------------------------
 local function Refresh()
   if not frame then return end
   local msg
-  if db.tab == 4 then
+  if db.tab == 2 or db.tab == 3 then
     -- the tracker works without an item or Auctionator history
   elseif not ns.AuctionatorReady() then
     msg = "Auctionator isn't loaded."
@@ -2171,7 +2308,7 @@ local function Refresh()
     return
   end
   frame.empty:Hide()
-  local redraw = (db.tab == 1 and RedrawChart) or (db.tab == 2 and RedrawWeek) or (db.tab == 3 and RedrawDaily) or RedrawTracker
+  local redraw = (db.tab == 1 and RedrawChart) or (db.tab == 2 and RedrawTracker) or RedrawDeals
   local t0 = debugprofilestop and debugprofilestop()
   local ok, err = pcall(redraw)
   if t0 then ns.perf.redraw, ns.perf.redrawTab = debugprofilestop() - t0, db.tab end
@@ -2218,22 +2355,91 @@ local function AHFrame()
   if ah and ah:IsShown() then return ah end
 end
 
+local SIZE_MIN, SIZE_MAX = 0.6, 1.5
+local OptionsChanged
+
+-- largest scale that still fits right of the AH (it's ~800 wide; screens are ~1365 UI units)
+local function DockFit(ah)
+  local ratio = ah:GetEffectiveScale() / UIParent:GetEffectiveScale()
+  local avail = (UIParent:GetRight() or 0) - (ah:GetRight() or 0) * ratio - 12
+  return math.max(SIZE_MIN, avail / FRAME_W)
+end
+
+-- the window's top-left corner in screen (UIParent) units, which don't change with its scale
+local function SavePosition()
+  local sc = frame:GetScale()
+  if frame:GetLeft() then db.pos = { ui = true, frame:GetLeft() * sc, frame:GetTop() * sc } end
+end
+
 local function PlaceFrame(undock)
   frame:ClearAllPoints()
+  local size = math.max(SIZE_MIN, math.min(SIZE_MAX, db.size or 1))
   local ah = db.dock and not undock and AHFrame()
   if ah then
-    -- shrink to fit the space right of the AH (it's ~800 wide; screens are ~1365 UI units)
-    local ratio = ah:GetEffectiveScale() / UIParent:GetEffectiveScale()
-    local avail = (UIParent:GetRight() or 0) - (ah:GetRight() or 0) * ratio - 12
-    frame:SetScale(math.max(0.7, math.min(1, avail / FRAME_W)))
+    frame:SetScale(math.min(size, DockFit(ah)))
     frame:SetPoint("TOPLEFT", ah, "TOPRIGHT", 8 / frame:GetScale(), 0)
     dockedToAH = true
   else
     dockedToAH = false
-    frame:SetScale(1)
-    if db.pos then frame:SetPoint(db.pos[1], UIParent, db.pos[2], db.pos[3], db.pos[4])
+    frame:SetScale(size)
+    local pos = db.pos
+    if pos and pos.ui then frame:SetPoint("TOPLEFT", UIParent, "BOTTOMLEFT", pos[1] / size, pos[2] / size)
+    elseif pos then frame:SetPoint(pos[1], UIParent, pos[2], pos[3] / size, pos[4] / size) -- saved by 1.11 or older
     else frame:SetPoint("CENTER") end
   end
+end
+
+-- drag the corner grip: the whole window scales, keeping its shape and its top-left corner in place
+local function AddResizeGrip()
+  local grip = CreateFrame("Button", nil, frame)
+  grip:SetSize(16, 16)
+  grip:SetPoint("BOTTOMRIGHT", -3, 3)
+  grip:SetFrameLevel(frame:GetFrameLevel() + 20)
+  grip:SetNormalTexture("Interface\\ChatFrame\\UI-ChatIM-SizeGrabber-Up")
+  grip:SetHighlightTexture("Interface\\ChatFrame\\UI-ChatIM-SizeGrabber-Highlight")
+  grip:SetPushedTexture("Interface\\ChatFrame\\UI-ChatIM-SizeGrabber-Down")
+  grip:RegisterForClicks("RightButtonUp")
+  local leftU, topU, grab, maxSize
+  local function Apply(size)
+    frame:SetScale(size)
+    frame:ClearAllPoints()
+    local ah = dockedToAH and AHFrame()
+    if ah then frame:SetPoint("TOPLEFT", ah, "TOPRIGHT", 8 / size, 0)
+    else frame:SetPoint("TOPLEFT", UIParent, "BOTTOMLEFT", leftU / size, topU / size) end
+  end
+  grip:SetScript("OnMouseDown", function(self, button)
+    if button ~= "LeftButton" then return end
+    local sc, ui = frame:GetScale(), UIParent:GetEffectiveScale()
+    leftU, topU = frame:GetLeft() * sc, frame:GetTop() * sc
+    grab = frame:GetRight() * sc - GetCursorPosition() / ui -- so the corner doesn't jump to the cursor
+    local ah = dockedToAH and AHFrame()
+    maxSize = ah and math.min(SIZE_MAX, DockFit(ah)) or SIZE_MAX
+    self:SetScript("OnUpdate", function()
+      local w = GetCursorPosition() / ui + grab - leftU
+      local size = math.max(SIZE_MIN, math.min(maxSize, w / FRAME_W))
+      if math.abs(size - frame:GetScale()) > 0.002 then Apply(size) end
+    end)
+  end)
+  grip:SetScript("OnMouseUp", function(self, button)
+    if button ~= "LeftButton" or not self:GetScript("OnUpdate") then return end
+    self:SetScript("OnUpdate", nil)
+    db.size = math.floor(frame:GetScale() * 100 + 0.5) / 100
+    if not dockedToAH then SavePosition() end
+    if OptionsChanged then OptionsChanged() end
+  end)
+  grip:SetScript("OnClick", function() -- right-click: back to normal size
+    db.size = 1
+    if not dockedToAH then SavePosition() end
+    PlaceFrame(not dockedToAH)
+    if OptionsChanged then OptionsChanged() end
+  end)
+  grip:SetScript("OnEnter", function(self)
+    GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+    GameTooltip:SetText("Resize")
+    GameTooltip:AddLine("Drag to make the window bigger or smaller. Right-click for normal size.", 1, 1, 1, true)
+    GameTooltip:Show()
+  end)
+  grip:SetScript("OnLeave", function() GameTooltip:Hide() end)
 end
 
 ---------------------------------------------------------------------------
@@ -2283,6 +2489,10 @@ local OPTIONS = {
   { key = "autoOpen", label = "Open with the auction house" },
   { key = "dock", label = "Dock beside the auction house", onChange = function() if frame then PlaceFrame() end end },
   { key = "follow", label = "Follow the item I'm viewing" },
+  { "-", "Window" },
+  { key = "size", label = "Window size", choices = { { 0.8, "80%" }, { 1, "100%" }, { 1.15, "115%" }, { 1.3, "130%" } },
+    tip = "Or drag the grip in the window's bottom-right corner for any size from 60% to 150%. When docked, the window never grows past the space beside the auction house.",
+    onChange = function() if frame then if not dockedToAH then SavePosition() end; PlaceFrame(not dockedToAH) end end },
   { "-", "Other" },
   { key = "minimapButton", label = "Show minimap button", get = MinimapButtonShown,
     onChange = function() if UpdateLaunchers then UpdateLaunchers() end end },
@@ -2314,7 +2524,7 @@ local APPEARANCE = {
     tip = "Adds axis titles and a caption with the number of days, the forecast model and what the band means." },
 }
 
-local OptionsChanged -- set below; re-syncs every options view
+-- OptionsChanged is declared above PlaceFrame; set below, re-syncs every options view
 
 local function AddTip(widget, title, tip)
   if not tip then return end
@@ -2354,6 +2564,9 @@ local function BuildOptions(parent, x, y, list)
             local p = STYLE_PRESETS[ch[1]]
             for k, v in pairs(p) do db.style[k] = v end
             db.style.preset = ch[1]
+          elseif o.key then
+            db[o.key] = ch[1]
+            if o.onChange then o.onChange() end
           else
             db.style[o.skey] = ch[1]
             db.style.preset = "custom"
@@ -2365,8 +2578,11 @@ local function BuildOptions(parent, x, y, list)
         prev = b
       end
       function row:Sync()
-        local cur = o.preset and db.style.preset or db.style[o.skey]
-        for _, b in ipairs(self.buttons) do b:SetActive(b.value == cur) end
+        local cur = o.preset and db.style.preset or (o.key and db[o.key]) or db.style[o.skey]
+        for _, b in ipairs(self.buttons) do
+          local v = b.value
+          b:SetActive(type(v) == "number" and type(cur) == "number" and math.abs(v - cur) < 0.005 or v == cur)
+        end
       end
       rows[#rows + 1] = row
       y = y - 22
@@ -2482,162 +2698,167 @@ end
 ---------------------------------------------------------------------------
 -- CPU / memory readout (footer, visible on every tab)
 ---------------------------------------------------------------------------
-local function GetMemoryKB()
-  if UpdateAddOnMemoryUsage then pcall(UpdateAddOnMemoryUsage) end
-  local f = GetAddOnMemoryUsage or (C_AddOns and C_AddOns.GetAddOnMemoryUsage)
-  if not f then return nil end
-  local ok, kb = pcall(f, ADDON)
-  return ok and kb or nil
-end
+local BuildPerfStrip
+do
+  local function GetMemoryKB()
+    if UpdateAddOnMemoryUsage then pcall(UpdateAddOnMemoryUsage) end
+    local f = GetAddOnMemoryUsage or (C_AddOns and C_AddOns.GetAddOnMemoryUsage)
+    if not f then return nil end
+    local ok, kb = pcall(f, ADDON)
+    return ok and kb or nil
+  end
 
-local cpuInfo = {}
-local function ProfilerMetric(fn, a, b)
-  local ok, v
-  if b ~= nil then ok, v = pcall(fn, a, b) else ok, v = pcall(fn, a) end
-  return ok and v or nil
-end
+  local cpuInfo = {}
+  local function ProfilerMetric(fn, a, b)
+    local ok, v
+    if b ~= nil then ok, v = pcall(fn, a, b) else ok, v = pcall(fn, a) end
+    return ok and v or nil
+  end
 
--- Fills and returns one reused table (no garbage per tick)
-local function GetCPU()
-  local P = C_AddOnProfiler
-  local M = Enum and Enum.AddOnProfilerMetric
-  if P and P.GetAddOnMetric and M then
-    local on = true
-    if P.IsEnabled then on = ProfilerMetric(P.IsEnabled) end
-    if on then
-      cpuInfo.source = "profiler"
-      cpuInfo.recent = M.RecentAverageTime and ProfilerMetric(P.GetAddOnMetric, ADDON, M.RecentAverageTime)
-      cpuInfo.session = M.SessionAverageTime and ProfilerMetric(P.GetAddOnMetric, ADDON, M.SessionAverageTime)
-      cpuInfo.peak = M.PeakTime and ProfilerMetric(P.GetAddOnMetric, ADDON, M.PeakTime)
-      cpuInfo.allRecent = P.GetOverallMetric and M.RecentAverageTime and ProfilerMetric(P.GetOverallMetric, M.RecentAverageTime)
-      cpuInfo.total = nil
+  -- Fills and returns one reused table (no garbage per tick)
+  local function GetCPU()
+    local P = C_AddOnProfiler
+    local M = Enum and Enum.AddOnProfilerMetric
+    if P and P.GetAddOnMetric and M then
+      local on = true
+      if P.IsEnabled then on = ProfilerMetric(P.IsEnabled) end
+      if on then
+        cpuInfo.source = "profiler"
+        cpuInfo.recent = M.RecentAverageTime and ProfilerMetric(P.GetAddOnMetric, ADDON, M.RecentAverageTime)
+        cpuInfo.session = M.SessionAverageTime and ProfilerMetric(P.GetAddOnMetric, ADDON, M.SessionAverageTime)
+        cpuInfo.peak = M.PeakTime and ProfilerMetric(P.GetAddOnMetric, ADDON, M.PeakTime)
+        cpuInfo.allRecent = P.GetOverallMetric and M.RecentAverageTime and ProfilerMetric(P.GetOverallMetric, M.RecentAverageTime)
+        cpuInfo.total = nil
+        return cpuInfo
+      end
+    end
+    if GetCVar and GetCVar("scriptProfile") == "1" and GetAddOnCPUUsage then
+      if UpdateAddOnCPUUsage then UpdateAddOnCPUUsage() end
+      cpuInfo.source, cpuInfo.total = "scriptProfile", GetAddOnCPUUsage(ADDON)
+      cpuInfo.recent, cpuInfo.session, cpuInfo.peak, cpuInfo.allRecent = nil, nil, nil, nil
       return cpuInfo
     end
+    return nil
   end
-  if GetCVar and GetCVar("scriptProfile") == "1" and GetAddOnCPUUsage then
-    if UpdateAddOnCPUUsage then UpdateAddOnCPUUsage() end
-    cpuInfo.source, cpuInfo.total = "scriptProfile", GetAddOnCPUUsage(ADDON)
-    cpuInfo.recent, cpuInfo.session, cpuInfo.peak, cpuInfo.allRecent = nil, nil, nil, nil
-    return cpuInfo
-  end
-  return nil
-end
 
-local function Graded(v, good, ok, fmt)
-  local c = (v < good and "ff40ff40") or (v < ok and "ffffd100") or "ffff5050"
-  return "|c" .. c .. string.format(fmt, v) .. "|r"
-end
-
-local perf = { mem = nil, memAt = -100, cpu = nil }
-
-local perfParts, perfLast = {}, nil
-local function UpdatePerfText()
-  local now = GetTime()
-  -- UpdateAddOnMemoryUsage walks every add-on's memory, so it's sampled sparingly
-  if now - perf.memAt >= 10 then perf.mem, perf.memAt = GetMemoryKB(), now end
-  perf.cpu = GetCPU()
-  local parts = perfParts
-  wipe(parts)
-  local cpu = perf.cpu
-  if cpu and cpu.recent then
-    parts[#parts + 1] = "|cff8a8d96CPU|r " .. Graded(cpu.recent, 0.1, 0.5, "%.3f") .. " ms/frame"
-  elseif cpu and cpu.total then
-    parts[#parts + 1] = "|cff8a8d96CPU|r " .. string.format("%.0f ms total", cpu.total)
-  else
-    parts[#parts + 1] = "|cff8a8d96CPU|r |cff808080n/a|r"
+  local function Graded(v, good, ok, fmt)
+    local c = (v < good and "ff40ff40") or (v < ok and "ffffd100") or "ffff5050"
+    return "|c" .. c .. string.format(fmt, v) .. "|r"
   end
-  if perf.mem then
-    local mem = perf.mem >= 1024 and string.format("%.2f MB", perf.mem / 1024) or string.format("%.0f KB", perf.mem)
-    local mb = perf.mem / 1024
-    local col = (mb < 2 and "ff40ff40") or (mb < 8 and "ffffd100") or "ffff5050"
-    parts[#parts + 1] = "|cff8a8d96MEM|r |c" .. col .. mem .. "|r"
-  end
-  if ns.perf.redraw then
-    parts[#parts + 1] = "|cff8a8d96DRAW|r " .. Graded(ns.perf.redraw, 8, 25, "%.1f") .. " ms"
-  end
-  local text = table.concat(parts, "   ")
-  if text ~= perfLast then perfLast = text; frame.perfText:SetText(text) end
-end
 
-local function ShowPerfTooltip(self)
-  UpdatePerfText()
-  GameTooltip:SetOwner(self, "ANCHOR_TOP")
-  GameTooltip:AddLine("Auctionator Price History: performance", 1, 1, 1)
-  local cpu = perf.cpu
-  if cpu and cpu.source == "profiler" then
-    if cpu.recent then GameTooltip:AddDoubleLine("CPU, recent avg", string.format("%.3f ms/frame", cpu.recent), 0.8, 0.8, 0.8, 1, 1, 1) end
-    if cpu.session then GameTooltip:AddDoubleLine("CPU, session avg", string.format("%.3f ms/frame", cpu.session), 0.8, 0.8, 0.8, 1, 1, 1) end
-    if cpu.peak then GameTooltip:AddDoubleLine("CPU, peak frame", string.format("%.2f ms", cpu.peak), 0.8, 0.8, 0.8, 1, 1, 1) end
-    if cpu.recent and cpu.allRecent and cpu.allRecent > 0 then
-      GameTooltip:AddDoubleLine("Share of all add-ons", string.format("%.1f%%", cpu.recent / cpu.allRecent * 100), 0.8, 0.8, 0.8, 1, 1, 1)
+  local perf = { mem = nil, memAt = -100, cpu = nil }
+
+  local perfParts, perfLast = {}, nil
+  local function UpdatePerfText()
+    local now = GetTime()
+    -- UpdateAddOnMemoryUsage walks every add-on's memory, so it's sampled sparingly
+    if now - perf.memAt >= 30 and not (InCombatLockdown and InCombatLockdown()) then
+      perf.mem, perf.memAt = GetMemoryKB(), now
     end
-  elseif cpu and cpu.source == "scriptProfile" then
-    GameTooltip:AddDoubleLine("CPU since load", string.format("%.0f ms", cpu.total or 0), 0.8, 0.8, 0.8, 1, 1, 1)
-  else
-    GameTooltip:AddLine("This client doesn't expose per-add-on CPU numbers.", 0.7, 0.7, 0.7, true)
-  end
-  if perf.mem then GameTooltip:AddDoubleLine("Memory", string.format("%.0f KB", perf.mem), 0.8, 0.8, 0.8, 1, 1, 1) end
-  if ns.perf.redraw then
-    local names = { "Price Chart", "By Weekday", "Daily Prices", "Profit" }
-    GameTooltip:AddDoubleLine("Last redraw (" .. (names[ns.perf.redrawTab] or "?") .. ")",
-      string.format("%.1f ms", ns.perf.redraw), 0.8, 0.8, 0.8, 1, 1, 1)
-  end
-  if ns.perf.arima then
-    GameTooltip:AddDoubleLine("Last ARIMA fit", string.format("%.1f ms", ns.perf.arima), 0.8, 0.8, 0.8, 1, 1, 1)
-  end
-  GameTooltip:AddLine(" ")
-  GameTooltip:AddLine("Redraws and ARIMA fits only happen when you change item, range or tab, " ..
-    "so the per-frame cost stays near zero while the window is idle.", 0.6, 0.6, 0.6, true)
-  GameTooltip:AddLine("Memory includes temporary garbage the game hasn't cleaned up yet, so it climbs while " ..
-    "you browse and drops when the game's garbage collector runs.", 0.6, 0.6, 0.6, true)
-  GameTooltip:AddLine("Click to clean up now and see what the addon really uses (cleans every add-on; " ..
-    "may cause a brief hitch).", 0.4, 0.8, 1, true)
-  GameTooltip:Show()
-end
-
-local function BuildPerfStrip()
-  frame.perfText = frame:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-  frame.perfText:SetPoint("BOTTOMLEFT", frame, "BOTTOMLEFT", 12, 9)
-  frame.perfText:SetJustifyH("LEFT")
-  local hit = CreateFrame("Frame", nil, frame)
-  hit:SetPoint("BOTTOMLEFT", frame, "BOTTOMLEFT", 8, 4)
-  hit:SetSize(300, 20)
-  hit:EnableMouse(true)
-  hit:SetScript("OnEnter", ShowPerfTooltip)
-  -- click: let the game collect garbage now, then report what this addon really keeps
-  hit:SetScript("OnMouseUp", function(self)
-    local before = GetMemoryKB()
-    collectgarbage("collect")
-    local after = GetMemoryKB()
-    perf.mem, perf.memAt = after, GetTime()
-    if before and after then
-      print(string.format("|cffffd100Price History:|r memory %.0f KB -> %.0f KB after cleanup " ..
-        "(%.0f KB was temporary garbage).", before, after, math.max(0, before - after)))
+    perf.cpu = GetCPU()
+    local parts = perfParts
+    wipe(parts)
+    local cpu = perf.cpu
+    if cpu and cpu.recent then
+      parts[#parts + 1] = "|cff8a8d96CPU|r " .. Graded(cpu.recent, 0.1, 0.5, "%.3f") .. " ms/frame"
+    elseif cpu and cpu.total then
+      parts[#parts + 1] = "|cff8a8d96CPU|r " .. string.format("%.0f ms total", cpu.total)
+    else
+      parts[#parts + 1] = "|cff8a8d96CPU|r |cff808080n/a|r"
     end
-    UpdatePerfText()
-    ShowPerfTooltip(self)
-  end)
-  hit:SetScript("OnLeave", function() GameTooltip:Hide() end)
-  -- one tick per second, only while the window is open
-  local ticker
-  local function Start()
-    if ticker or not C_Timer or not C_Timer.NewTicker then return end
-    UpdatePerfText()
-    ticker = C_Timer.NewTicker(1, UpdatePerfText)
+    if perf.mem then
+      local mem = perf.mem >= 1024 and string.format("%.2f MB", perf.mem / 1024) or string.format("%.0f KB", perf.mem)
+      local mb = perf.mem / 1024
+      local col = (mb < 2 and "ff40ff40") or (mb < 8 and "ffffd100") or "ffff5050"
+      parts[#parts + 1] = "|cff8a8d96MEM|r |c" .. col .. mem .. "|r"
+    end
+    if ns.perf.redraw then
+      parts[#parts + 1] = "|cff8a8d96DRAW|r " .. Graded(ns.perf.redraw, 8, 25, "%.1f") .. " ms"
+    end
+    local text = table.concat(parts, "   ")
+    if text ~= perfLast then perfLast = text; frame.perfText:SetText(text) end
   end
-  local function Stop()
-    if ticker then ticker:Cancel(); ticker = nil end
+
+  local function ShowPerfTooltip(self)
+    UpdatePerfText()
+    GameTooltip:SetOwner(self, "ANCHOR_TOP")
+    GameTooltip:AddLine("Auctionator Price History: performance", 1, 1, 1)
+    local cpu = perf.cpu
+    if cpu and cpu.source == "profiler" then
+      if cpu.recent then GameTooltip:AddDoubleLine("CPU, recent avg", string.format("%.3f ms/frame", cpu.recent), 0.8, 0.8, 0.8, 1, 1, 1) end
+      if cpu.session then GameTooltip:AddDoubleLine("CPU, session avg", string.format("%.3f ms/frame", cpu.session), 0.8, 0.8, 0.8, 1, 1, 1) end
+      if cpu.peak then GameTooltip:AddDoubleLine("CPU, peak frame", string.format("%.2f ms", cpu.peak), 0.8, 0.8, 0.8, 1, 1, 1) end
+      if cpu.recent and cpu.allRecent and cpu.allRecent > 0 then
+        GameTooltip:AddDoubleLine("Share of all add-ons", string.format("%.1f%%", cpu.recent / cpu.allRecent * 100), 0.8, 0.8, 0.8, 1, 1, 1)
+      end
+    elseif cpu and cpu.source == "scriptProfile" then
+      GameTooltip:AddDoubleLine("CPU since load", string.format("%.0f ms", cpu.total or 0), 0.8, 0.8, 0.8, 1, 1, 1)
+    else
+      GameTooltip:AddLine("This client doesn't expose per-add-on CPU numbers.", 0.7, 0.7, 0.7, true)
+    end
+    if perf.mem then GameTooltip:AddDoubleLine("Memory", string.format("%.0f KB", perf.mem), 0.8, 0.8, 0.8, 1, 1, 1) end
+    if ns.perf.redraw then
+      local names = { "Price Chart", "Profit", "Trade Deals" }
+      GameTooltip:AddDoubleLine("Last redraw (" .. (names[ns.perf.redrawTab] or "?") .. ")",
+        string.format("%.1f ms", ns.perf.redraw), 0.8, 0.8, 0.8, 1, 1, 1)
+    end
+    if ns.perf.arima then
+      GameTooltip:AddDoubleLine("Last ARIMA fit", string.format("%.1f ms", ns.perf.arima), 0.8, 0.8, 0.8, 1, 1, 1)
+    end
+    GameTooltip:AddLine(" ")
+    GameTooltip:AddLine("Redraws and ARIMA fits only happen when you change item, range or tab, " ..
+      "so the per-frame cost stays near zero while the window is idle.", 0.6, 0.6, 0.6, true)
+    GameTooltip:AddLine("Memory includes temporary garbage the game hasn't cleaned up yet, so it climbs while " ..
+      "you browse and drops when the game's garbage collector runs.", 0.6, 0.6, 0.6, true)
+    GameTooltip:AddLine("Click to clean up now and see what the addon really uses (cleans every add-on; " ..
+      "may cause a brief hitch).", 0.4, 0.8, 1, true)
+    GameTooltip:Show()
   end
-  frame:HookScript("OnShow", Start)
-  frame:HookScript("OnHide", Stop)
-  if not (C_Timer and C_Timer.NewTicker) then
-    local elapsed = 1
-    hit:SetScript("OnUpdate", function(_, dt)
-      elapsed = elapsed + (dt or 0)
-      if elapsed >= 1 then elapsed = 0; UpdatePerfText() end
+
+  function BuildPerfStrip()
+    frame.perfText = frame:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    frame.perfText:SetPoint("BOTTOMLEFT", frame, "BOTTOMLEFT", 12, 9)
+    frame.perfText:SetJustifyH("LEFT")
+    local hit = CreateFrame("Frame", nil, frame)
+    hit:SetPoint("BOTTOMLEFT", frame, "BOTTOMLEFT", 8, 4)
+    hit:SetSize(300, 20)
+    hit:EnableMouse(true)
+    hit:SetScript("OnEnter", ShowPerfTooltip)
+    -- click: let the game collect garbage now, then report what this addon really keeps
+    hit:SetScript("OnMouseUp", function(self)
+      local before = GetMemoryKB()
+      collectgarbage("collect")
+      local after = GetMemoryKB()
+      perf.mem, perf.memAt = after, GetTime()
+      if before and after then
+        print(string.format("|cffffd100Price History:|r memory %.0f KB -> %.0f KB after cleanup " ..
+          "(%.0f KB was temporary garbage).", before, after, math.max(0, before - after)))
+      end
+      UpdatePerfText()
+      ShowPerfTooltip(self)
     end)
+    hit:SetScript("OnLeave", function() GameTooltip:Hide() end)
+    -- one tick per second, only while the window is open
+    local ticker
+    local function Start()
+      if ticker or not C_Timer or not C_Timer.NewTicker then return end
+      UpdatePerfText()
+      ticker = C_Timer.NewTicker(1, UpdatePerfText)
+    end
+    local function Stop()
+      if ticker then ticker:Cancel(); ticker = nil end
+    end
+    frame:HookScript("OnShow", Start)
+    frame:HookScript("OnHide", Stop)
+    if not (C_Timer and C_Timer.NewTicker) then
+      local elapsed = 1
+      hit:SetScript("OnUpdate", function(_, dt)
+        elapsed = elapsed + (dt or 0)
+        if elapsed >= 1 then elapsed = 0; UpdatePerfText() end
+      end)
+    end
+    if frame:IsShown() then Start() end
   end
-  if frame:IsShown() then Start() end
 end
 
 local BuildFrame
@@ -2674,10 +2895,12 @@ function BuildFrame()
   frame = f
 
   frame:SetSize(FRAME_W, FRAME_H)
-  frame:SetFrameStrata("HIGH")
+  -- same layer as the bags and other game windows, so whichever was clicked or dragged last is on top
+  frame:SetFrameStrata("MEDIUM")
   frame:SetToplevel(true)
   frame:SetClampedToScreen(true)
   frame:SetMovable(true)
+  AddResizeGrip()
   frame:EnableMouse(true)
   frame:RegisterForDrag("LeftButton")
   frame:SetScript("OnDragStart", frame.StartMoving)
@@ -2686,8 +2909,7 @@ function BuildFrame()
     if dockedToAH then
       dockedToAH = false -- moved away from the AH for this visit
     else
-      local p, _, rp, x, y = self:GetPoint()
-      db.pos = { p, rp, x, y }
+      SavePosition()
     end
   end)
   tinsert(UISpecialFrames, frame:GetName())
@@ -2758,7 +2980,7 @@ function BuildFrame()
 
   -- Pages
   pages = {}
-  for i = 1, 4 do
+  for i = 1, 3 do
     local p = CreateFrame("Frame", nil, frame)
     p:SetAllPoints()
     p:Hide()
@@ -2766,12 +2988,12 @@ function BuildFrame()
   end
   BuildChartPage(pages[1])
   -- the other tabs are built the first time you open them
-  pages[2].build, pages[3].build, pages[4].build = BuildWeekPage, BuildDailyPage, BuildTrackerPage
+  pages[2].build, pages[3].build = BuildTrackerPage, BuildDealsPage
   plot:SetScript("OnReceiveDrag", OnDrop)
 
   -- Tabs under the window, like the auction house's Buy/Sell/Auctions tabs
   frame.Tabs = {}
-  local names = { "Price Chart", "By Weekday", "Daily Prices", "Profit" }
+  local names = { "Price Chart", "Profit", "Trade Deals" }
   for i, name in ipairs(names) do
     local ok, tab = pcall(CreateFrame, "Button", "AuctionatorPriceHistoryFrameTab" .. i, frame, "PanelTabButtonTemplate")
     if not ok or not tab then
@@ -3049,7 +3271,7 @@ local function OnTakeMail(index)
   LedgerAdd("sales", { math.floor(arrived), id or 0, count or 1, bid or 0, consignment or 0, deposit or 0 },
     nil)
   if not id then Ledger().names[0] = "Unknown items" end
-  if frame and frame:IsShown() and db.tab == 4 then Refresh() end
+  if frame and frame:IsShown() and db.tab == 2 then Refresh() end
 end
 
 local mailHooked = false
@@ -3100,7 +3322,7 @@ end
 local liveRedrawPending = false
 local function LiveChanged(itemID)
   if liveRedrawPending or not frame or not frame:IsShown() then return end
-  if itemID ~= ns.ItemIDFromLink(state.link or "") and db.tab ~= 4 then return end
+  if itemID ~= ns.ItemIDFromLink(state.link or "") and db.tab ~= 2 then return end
   liveRedrawPending = true
   C_Timer.After(0.3, function() liveRedrawPending = false; Refresh() end)
 end
@@ -3189,7 +3411,7 @@ local function AddTooltipLines(tt, link, needShow)
     if buys and needShow then tt:Show() end
     return
   end
-  local ok, s = pcall(ns.TooltipSummary, link)
+  local ok, s = pcall(ns.TooltipSummary, link, InCombatLockdown and InCombatLockdown())
   if not ok or not s then
     if buys and needShow then tt:Show() end
     return
@@ -3245,11 +3467,19 @@ local autoOpened = false
 local ev = CreateFrame("Frame")
 ev:RegisterEvent("ADDON_LOADED")
 ev:RegisterEvent("PLAYER_LOGIN")
-for _, e in ipairs({ "AUCTION_HOUSE_SHOW", "AUCTION_HOUSE_CLOSED", "COMMODITY_SEARCH_RESULTS_UPDATED",
-                     "ITEM_SEARCH_RESULTS_UPDATED", "AUCTION_ITEM_LIST_UPDATE",
+-- rare events: always on (purchases and new auctions must never be missed)
+for _, e in ipairs({ "AUCTION_HOUSE_SHOW", "AUCTION_HOUSE_CLOSED",
                      "COMMODITY_PRICE_UPDATED", "COMMODITY_PURCHASE_SUCCEEDED", "COMMODITY_PURCHASE_FAILED",
                      "AUCTION_HOUSE_PURCHASE_COMPLETED", "AUCTION_HOUSE_AUCTION_CREATED" }) do
   pcall(ev.RegisterEvent, ev, e) -- some events only exist on some clients
+end
+-- frequent events (they fire thousands of times during scans): only while the AH is open
+local AH_BUSY_EVENTS = { "COMMODITY_SEARCH_RESULTS_UPDATED", "ITEM_SEARCH_RESULTS_UPDATED",
+                         "REPLICATE_ITEM_LIST_UPDATE" }
+local function SetAHListening(on)
+  for _, e in ipairs(AH_BUSY_EVENTS) do
+    if on then pcall(ev.RegisterEvent, ev, e) else pcall(ev.UnregisterEvent, ev, e) end
+  end
 end
 
 local function OnAHShow()
@@ -3266,20 +3496,6 @@ local function OnAHShow()
     frame:Show()
     Refresh()
   end
-end
-
-local function OnClassicListUpdate()
-  if not GetNumAuctionItems or not GetAuctionItemLink then return end
-  local n = GetNumAuctionItems("list")
-  if not n or n == 0 or n > 50 then return end
-  local id, link
-  for i = 1, n do
-    local l = GetAuctionItemLink("list", i)
-    local iid = ns.ItemIDFromLink(l)
-    if not iid or (id and iid ~= id) then return end -- mixed results: not a single-item view
-    id, link = iid, link or l
-  end
-  FollowLink(link)
 end
 
 ev:SetScript("OnEvent", function(self, event, arg1, arg2)
@@ -3305,14 +3521,19 @@ ev:SetScript("OnEvent", function(self, event, arg1, arg2)
     print("|cffffd100Auctionator Price History|r " .. (version and ("v" .. version .. " ") or "") .. "loaded" ..
       (ns.AuctionatorReady() and "" or " |cffff5050(Auctionator data not found)|r") .. ". Type /aph to open.")
   elseif event == "AUCTION_HOUSE_SHOW" then
+    SetAHListening(true)
     -- let Blizzard build/show the AH frame first
     C_Timer.After(0.05, function() xpcall(OnAHShow, Report) end)
   elseif event == "AUCTION_HOUSE_CLOSED" then
+    SetAHListening(false)
     if frame then
       if autoOpened then frame:Hide() end
       if dockedToAH then PlaceFrame(true) end
     end
     autoOpened = false
+  elseif event == "REPLICATE_ITEM_LIST_UPDATE" then
+    local ok, err = pcall(OnReplicateUpdate)
+    if not ok then Report(err) end
   elseif event == "AUCTION_HOUSE_AUCTION_CREATED" then
     local ok, err = pcall(OnAuctionCreated)
     if not ok then Report(err) end
@@ -3331,8 +3552,6 @@ ev:SetScript("OnEvent", function(self, event, arg1, arg2)
     if type(arg1) == "table" and (arg1.battlePetSpeciesID or 0) == 0 then
       FollowItemID(arg1.itemID, arg1.itemLevel)
     end
-  elseif event == "AUCTION_ITEM_LIST_UPDATE" then
-    OnClassicListUpdate()
   end
 end)
 
@@ -3424,9 +3643,20 @@ SlashCmdList.AUCTIONATORPRICEHISTORY = function(msg)
     print("|cffffd100Price History:|r " .. label .. " " .. (db[key] and "on" or "off"))
   end
   if cmd == "reset" then
-    db.pos = nil
+    db.pos, db.size = nil, 1
     if frame then PlaceFrame() end
     ShowFrame()
+  elseif cmd:match("^size") then
+    local pct = tonumber(cmd:match("^size%s+(%d+)"))
+    if pct then
+      db.size = math.max(SIZE_MIN, math.min(SIZE_MAX, pct / 100))
+      if frame then
+        if not dockedToAH and frame:IsShown() then SavePosition() end
+        PlaceFrame(not dockedToAH)
+      end
+      OptionsChanged()
+    end
+    print(("|cffffd100Price History:|r window size %d%% (/aph size 60-150)"):format(math.floor((db.size or 1) * 100 + 0.5)))
   elseif cmd == "tooltip" then Toggle("tooltip", "tooltip lines")
   elseif cmd == "options" or cmd == "config" then
     if Settings and Settings.OpenToCategory and ns.BuildSettingsPanel then
@@ -3457,7 +3687,7 @@ SlashCmdList.AUCTIONATORPRICEHISTORY = function(msg)
   elseif cmd == "help" then
     print("|cffffd100Price History:|r /aph [item] - open (no argument = hovered item)")
     print("  /aph options - settings.  /aph auto | follow | dock | tooltip | minimap - toggle options.")
-    print("  /aph buys - purchase count (/aph buys clear to delete).  /aph reset - recenter.")
+    print("  /aph buys - purchase count (/aph buys clear to delete).  /aph size 60-150 - window size.  /aph reset - recenter and normal size.")
   elseif msg ~= "" then
     ShowFrame(msg)
   else

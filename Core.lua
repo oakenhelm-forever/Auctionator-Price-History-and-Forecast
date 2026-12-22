@@ -120,12 +120,6 @@ local function HistoryFromApi(db, key)
   return SortByDay(out)
 end
 
--- Fallback: raw saved-variable layout { m = price, h = {[day]=high}, l = {[day]=low}, a = {[day]=count} }
-local function Lookup(t, day)
-  if type(t) ~= "table" then return nil end
-  return t[day] or t[tostring(day)]
-end
-
 -- Reads Auctionator's saved table using its own keys (no temporary key strings or day sets)
 local function HistoryFromRaw(entry)
   local out = {}
@@ -257,11 +251,6 @@ function ns.GetHistory(link, callback, extraKeys)
   end
 end
 
--- Sync lookup (no item-cache wait)
-function ns.GetHistorySync(link)
-  return FirstWithData(SyncKeys(link, {}))
-end
-
 ---------------------------------------------------------------------------
 -- Tooltip summary: computed straight from Auctionator's saved table into
 -- reusable scratch arrays (no per-day tables), cached as a few numbers per item.
@@ -354,8 +343,13 @@ local function ResolveKeySync(link)
   return found or nil
 end
 
-function ns.TooltipSummary(link)
+function ns.TooltipSummary(link, cachedOnly)
   if not link or not ns.AuctionatorReady() then return nil end
+  if cachedOnly then -- in combat: never compute, only reuse what's already known
+    local k = linkKey[link]
+    local c = k and summaryCache[k]
+    return c and c.s or nil
+  end
   local key = ResolveKeySync(link)
   if not key then return nil end
   local sig = Signature(key)
@@ -439,15 +433,6 @@ end
 function ns.MovingAverage(hist, span)
   span = span or 7
   return ns.Memo(hist, "ma" .. span, MovingAverageRaw, hist, span)
-end
-
--- day -> average, for quick lookup when drawing/hovering
-function ns.MovingAverageByDay(hist, span)
-  return ns.Memo(hist, "mabd" .. span, function()
-    local ma, byDay = ns.MovingAverage(hist, span), {}
-    for i, e in ipairs(hist) do byDay[e.day] = ma[i] end
-    return byDay
-  end)
 end
 
 function ns.WindowEntries(hist, window, today)
@@ -840,61 +825,6 @@ function ns.GetARIMA(win, hist)
 end
 
 ---------------------------------------------------------------------------
--- Price by weekday
----------------------------------------------------------------------------
-ns.WEEKDAYS = { [0] = "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" }
-ns.WEEKDAYS_LONG = { [0] = "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday" }
-
-function ns.Weekday(day)
-  return tonumber(date("%w", ns.DayToTime(day) + 12 * 3600))
-end
-
--- Each day's price is divided by the average of the scans within +/-3 days,
--- so a rising or falling market doesn't masquerade as a weekday effect.
-local function WeekdayProfileRaw(hist)
-  local n = #hist
-  if n < 5 then return nil end
-  local b = {}
-  for w = 0, 6 do b[w] = { ratio = 0, n = 0, price = 0, avail = 0, availN = 0 } end
-  for i, e in ipairs(hist) do
-    local sum, cnt = 0, 0
-    for j = math.max(1, i - 6), math.min(n, i + 6) do
-      local o = hist[j]
-      if math.abs(o.day - e.day) <= 3 then sum, cnt = sum + o.low, cnt + 1 end
-    end
-    if cnt >= 3 then
-      local bk = b[ns.Weekday(e.day)]
-      bk.ratio = bk.ratio + e.low / (sum / cnt)
-      bk.n = bk.n + 1
-      bk.price = bk.price + e.low
-      if e.available then bk.avail, bk.availN = bk.avail + e.available, bk.availN + 1 end
-    end
-  end
-  local prof = { days = {}, weeks = (hist[n].day - hist[1].day + 1) / 7 }
-  local minN, withData = math.huge, 0
-  for w = 0, 6 do
-    local bk = b[w]
-    local d = { weekday = w, n = bk.n }
-    if bk.n > 0 then
-      d.pct = bk.ratio / bk.n - 1
-      d.avgPrice = bk.price / bk.n
-      d.avgAvail = bk.availN > 0 and bk.avail / bk.availN or nil
-      withData = withData + 1
-      minN = math.min(minN, bk.n)
-      if not prof.cheapest or d.pct < prof.cheapest.pct then prof.cheapest = d end
-      if not prof.priciest or d.pct > prof.priciest.pct then prof.priciest = d end
-    end
-    prof.days[w] = d
-  end
-  if withData < 2 then return nil end
-  prof.swing = prof.priciest.pct - prof.cheapest.pct
-  if withData == 7 and minN >= 3 then prof.confidence = "good"
-  elseif withData >= 5 and minN >= 2 then prof.confidence = "rough"
-  else prof.confidence = "very little data" end
-  return prof
-end
-
----------------------------------------------------------------------------
 -- Where the current price sits in its history
 ---------------------------------------------------------------------------
 function ns.Signal(vs30, percentile, n)
@@ -965,8 +895,35 @@ local function InsightsRaw(hist)
   return ins
 end
 
-function ns.WeekdayProfile(hist)
-  return ns.Memo(hist, "wk", WeekdayProfileRaw, hist)
+
+---------------------------------------------------------------------------
+-- Deal reference price: median lowest buyout over the last 14 days, read
+-- straight from Auctionator's saved table into a reused scratch array.
+-- Returns median, number of days; false if there isn't enough history.
+---------------------------------------------------------------------------
+local refScratch = {}
+ns.DEAL_DAYS, ns.DEAL_MIN_DAYS = 14, 5
+
+function ns.DealReference(itemID, today)
+  local raw = Auctionator and Auctionator.Database and Auctionator.Database.db
+  if type(raw) ~= "table" then return nil end
+  local entry = raw[tostring(itemID)]
+  if type(entry) ~= "table" then return false end
+  local src = (type(entry.l) == "table" and entry.l) or (type(entry.h) == "table" and entry.h)
+  if not src then return false end
+  local n, cutoff = 0, today - ns.DEAL_DAYS
+  for k, v in pairs(src) do
+    local d = tonumber(k)
+    if d and d > cutoff then
+      local p = tonumber(v)
+      if p and p > 0 then n = n + 1; refScratch[n] = p end
+    end
+  end
+  if n < ns.DEAL_MIN_DAYS then return false end
+  for i = #refScratch, n + 1, -1 do refScratch[i] = nil end
+  table.sort(refScratch)
+  local med = (n % 2 == 1) and refScratch[(n + 1) / 2] or (refScratch[n / 2] + refScratch[n / 2 + 1]) / 2
+  return med, n
 end
 
 function ns.Insights(hist)
