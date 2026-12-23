@@ -143,7 +143,9 @@ local function BuyDay(b) return (b.t - ns.ScanDay0()) / ns.DAY end
 ---------------------------------------------------------------------------
 local live, liveN, LIVE_MAX, LIVE_FRESH = {}, 0, 150, 30 * 60
 
-local function SetLive(itemID, price)
+-- price is per item. For single auctions also: q = items in the listing that gave it,
+-- low/lowQ = the cheapest auction outright (its buyout and size), when that's a different listing.
+local function SetLive(itemID, price, q, low, lowQ)
   if not itemID or not price or price <= 0 then return false end
   local e = live[itemID]
   if not e then
@@ -152,21 +154,45 @@ local function SetLive(itemID, price)
     e = {}
     live[itemID] = e
   end
-  local changed = e.p ~= price
-  e.p, e.t = price, time()
+  local changed = e.p ~= price or e.q ~= q or e.low ~= low
+  e.p, e.t, e.q, e.low, e.lowQ = price, time(), q, low, lowQ
   return changed
+end
+
+-- the AH just said there's nothing listed: drop any earlier live price for the item
+local function ClearLive(itemID)
+  if itemID and live[itemID] then live[itemID] = nil; liveN = liveN - 1; return true end
+  return false
+end
+
+-- largest stack the item can form; a listing can never hold more than this
+local function MaxStack(itemID)
+  local n
+  if C_Item and C_Item.GetItemMaxStackSizeByID then
+    local ok, v = pcall(C_Item.GetItemMaxStackSizeByID, itemID); if ok then n = v end
+  end
+  if not n then n = select(8, GetItemInfo(itemID)) end
+  return n
 end
 
 -- price, age in seconds (only if seen in the last 30 minutes)
 local function LivePrice(itemID)
   local e = itemID and live[itemID]
-  if e and time() - e.t <= LIVE_FRESH then return e.p, time() - e.t end
+  if e and time() - e.t <= LIVE_FRESH then return e.p, time() - e.t, e end
 end
 
 local function AgeText(sec)
   if sec < 60 then return "just now" end
   if sec < 3600 then return math.floor(sec / 60) .. "m ago" end
   return math.floor(sec / 3600) .. "h ago"
+end
+
+-- "5g each in a stack of 3" reads as 5g for one unless it says so
+local function LiveText(p, age, e)
+  if e and e.q and e.q > 1 then -- short enough for the stats column; the chart tooltip has the rest
+    return ns.Money(p) .. " |cffb0b0b0ea\194\183x" .. e.q .. "|r |cff40ff40live|r"
+  end
+  return ns.Money(p) .. " |cff40ff40live " .. AgeText(age) .. "|r"
 end
 
 ---------------------------------------------------------------------------
@@ -605,9 +631,9 @@ end
 
 local function UpdateStats(s, ins, winAvg)
   local v = {}
-  local liveP, liveAge = LivePrice(ns.ItemIDFromLink(state.link or ""))
+  local liveP, liveAge, liveE = LivePrice(ns.ItemIDFromLink(state.link or ""))
   local cur = liveP or s.current
-  v.current = liveP and (ns.Money(liveP) .. " |cff40ff40live " .. AgeText(liveAge) .. "|r")
+  v.current = liveP and LiveText(liveP, liveAge, liveE)
     or (ns.Money(s.current) .. " |cff808080scan|r")
   if s.daysSinceSeen <= 0 then v.lastSeen = "today"
   elseif s.daysSinceSeen == 1 then v.lastSeen = "yesterday"
@@ -1157,8 +1183,16 @@ local function OnPlotUpdate(self)
     end
   elseif best.kind == "live" then
     GameTooltip:AddLine("Live auction house price", COL.price[1], COL.price[2], COL.price[3])
-    GameTooltip:AddDoubleLine("Lowest listing", ns.Money(best.mid), 0.8, 0.8, 0.8)
-    local _, age = LivePrice(ns.ItemIDFromLink(state.link or ""))
+    local _, age, e = LivePrice(ns.ItemIDFromLink(state.link or ""))
+    if e and e.q and e.q > 1 then
+      GameTooltip:AddDoubleLine("Cheapest per item", ns.Money(best.mid) .. " each", 0.8, 0.8, 0.8)
+      GameTooltip:AddDoubleLine("  from a stack of " .. e.q, ns.Money(best.mid * e.q), 0.6, 0.6, 0.6, 0.8, 0.8, 0.8)
+    else
+      GameTooltip:AddDoubleLine("Lowest listing", ns.Money(best.mid), 0.8, 0.8, 0.8)
+    end
+    if e and e.low then
+      GameTooltip:AddDoubleLine("Cheapest auction", ns.Money(e.low) .. (e.lowQ and e.lowQ > 1 and (" for " .. e.lowQ) or ""), 0.8, 0.8, 0.8)
+    end
     GameTooltip:AddLine("From the search results you viewed " .. AgeText(age or 0) .. ".", 0.6, 0.6, 0.6, true)
     GameTooltip:AddLine("Auctionator's scan history keeps the lowest price per day.", 0.5, 0.5, 0.5, true)
   elseif best.kind == "buy" then
@@ -1867,9 +1901,9 @@ function RedrawTracker()
   trackerUI.itemHead:SetText((ItemLabel(id)) .. "  |cff999999" .. periodText .. "|r")
   local it = agg.items[id]
   local values = {}
-  local liveP, age = LivePrice(id)
+  local liveP, age, liveE = LivePrice(id)
   local price = liveP or (#state.hist > 0 and state.hist[#state.hist].low) or nil
-  values.price = price and (ns.Money(price) .. (liveP and (" |cff40ff40live " .. AgeText(age) .. "|r") or " |cff808080scan|r"))
+  values.price = price and (liveP and LiveText(liveP, age, liveE) or (ns.Money(price) .. " |cff808080scan|r"))
   if it then
     local avgBuy = it.qb > 0 and it.spent / it.qb
     local avgSell = it.qs > 0 and it.net / it.qs
@@ -3287,15 +3321,19 @@ local function CaptureLiveCommodity(itemID)
   local AH = C_AuctionHouse
   if not (itemID and AH and AH.GetNumCommoditySearchResults) then return false end
   local ok, n = pcall(AH.GetNumCommoditySearchResults, itemID)
-  if not ok or not n or n == 0 then return false end
+  if not ok or not n then return false end
+  if n == 0 then return ClearLive(itemID) end
   local k = itemID .. ":" .. n
   if k == buying.lastLiveKey and GetTime() - (buying.lastLiveAt or 0) < 2 then return false end
   buying.lastLiveKey, buying.lastLiveAt = k, GetTime()
   local best
   for i = 1, math.min(n, 3) do
     local ok2, r = pcall(AH.GetCommoditySearchResultInfo, itemID, i)
-    if ok2 and r and r.unitPrice and (not best or r.unitPrice < best) then best = r.unitPrice end
+    -- skip rows that belong to another item (results left over from an earlier search)
+    if ok2 and r and r.unitPrice and (r.itemID == nil or r.itemID == itemID)
+       and (not best or r.unitPrice < best) then best = r.unitPrice end
   end
+  if not best then return ClearLive(itemID) end
   return SetLive(itemID, best)
 end
 
@@ -3303,20 +3341,33 @@ local function CaptureLiveItem(itemKey)
   local AH = C_AuctionHouse
   if not (itemKey and itemKey.itemID and AH and AH.GetNumItemSearchResults) then return false end
   local ok, n = pcall(AH.GetNumItemSearchResults, itemKey)
-  if not ok or not n or n == 0 then return false end
-  local best
+  if not ok or not n then return false end
+  if n == 0 then return ClearLive(itemKey.itemID) end
+  local best, bestQ, low, lowQ
   local k = itemKey.itemID .. ":" .. (itemKey.itemLevel or 0) .. ":" .. n
   if k == buying.lastLiveKey and GetTime() - (buying.lastLiveAt or 0) < 2 then return false end
   buying.lastLiveKey, buying.lastLiveAt = k, GetTime()
-  -- results come back cheapest first, so the first few listings are enough
+  buying.liveKey = itemKey -- for /aph live
+  -- results come back cheapest first, so the first few listings are enough.
+  -- buyoutAmount is for the whole listing, so stacks are divided down to a price per item
+  -- (the same unit Auctionator's scan history uses).
+  local maxStack = MaxStack(itemKey.itemID)
   for i = 1, math.min(n, 10) do
     local ok2, r = pcall(AH.GetItemSearchResultInfo, itemKey, i)
-    if ok2 and r and r.buyoutAmount and r.buyoutAmount > 0 then
-      local each = r.buyoutAmount / math.max(r.quantity or 1, 1)
-      if not best or each < best then best = each end
+    local rid = r and r.itemKey and r.itemKey.itemID
+    if ok2 and r and r.buyoutAmount and r.buyoutAmount > 0 and (rid == nil or rid == itemKey.itemID) then
+      local q = math.max(r.quantity or 1, 1)
+      -- a quantity the item can't stack to isn't a stack count: price the listing as one item
+      if maxStack and q > maxStack then q = 1 end
+      local each = r.buyoutAmount / q
+      if not best or each < best then best, bestQ = each, q end
+      if not low or r.buyoutAmount < low then low, lowQ = r.buyoutAmount, q end
     end
   end
-  return SetLive(itemKey.itemID, best and math.floor(best + 0.5))
+  if not best then return ClearLive(itemKey.itemID) end
+  best = math.floor(best + 0.5)
+  if bestQ == 1 and low == best then low, lowQ = nil, nil end -- same listing: nothing extra to say
+  return SetLive(itemKey.itemID, best, bestQ, low, lowQ)
 end
 
 local liveRedrawPending = false
@@ -3646,6 +3697,39 @@ SlashCmdList.AUCTIONATORPRICEHISTORY = function(msg)
     db.pos, db.size = nil, 1
     if frame then PlaceFrame() end
     ShowFrame()
+  elseif cmd == "live" then
+    local AH = C_AuctionHouse
+    local id = ns.ItemIDFromLink(state.link or "")
+    if not (id and AH) then
+      print("|cffffd100Price History:|r open an item in the window first.")
+      return
+    end
+    local p, age, e = LivePrice(id)
+    print(("|cffffd100Price History:|r item %d, max stack %s. Live price shown: %s"):format(id,
+      tostring(MaxStack(id) or "?"), p and (ns.Money(p) .. (e.q and e.q > 1 and (" each from a stack of " .. e.q) or "") .. ", " .. AgeText(age)) or "none"))
+    local nc = AH.GetNumCommoditySearchResults and AH.GetNumCommoditySearchResults(id) or 0
+    if nc > 0 then
+      print(("  commodity listings: %d (first 5)"):format(nc))
+      for i = 1, math.min(nc, 5) do
+        local r = AH.GetCommoditySearchResultInfo(id, i)
+        if r then print(("  %d) %s each  qty %s  item %s"):format(i, ns.Money(r.unitPrice or 0), tostring(r.quantity), tostring(r.itemID))) end
+      end
+    end
+    local key = buying.liveKey
+    if key and key.itemID == id and AH.GetNumItemSearchResults then
+      local n = AH.GetNumItemSearchResults(key) or 0
+      print(("  item listings: %d (first 10)"):format(n))
+      for i = 1, math.min(n, 10) do
+        local r = AH.GetItemSearchResultInfo(key, i)
+        if r then
+          print(("  %d) buyout %s  qty %s  bid %s  item %s"):format(i,
+            r.buyoutAmount and ns.Money(r.buyoutAmount) or "-", tostring(r.quantity),
+            r.bidAmount and ns.Money(r.bidAmount) or "-", tostring(r.itemKey and r.itemKey.itemID)))
+        end
+      end
+    elseif nc == 0 then
+      print("  no search results for this item right now (search it in the auction house, then run this again)")
+    end
   elseif cmd:match("^size") then
     local pct = tonumber(cmd:match("^size%s+(%d+)"))
     if pct then

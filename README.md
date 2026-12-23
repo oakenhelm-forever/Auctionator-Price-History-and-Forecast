@@ -29,6 +29,7 @@ Price-history charts, forecasts and a profit tracker built on the prices [Auctio
 | `/aph options` | Settings (also under *Settings → AddOns*) |
 | `/aph auto` · `follow` · `dock` · `tooltip` · `minimap` | Toggle each option |
 | `/aph buys` · `buys clear` | Count or delete recorded purchases |
+| `/aph live` | Show the live price the addon is using for the current item, its max stack size, and the raw listings the auction house returned |
 | `/aph size 60-150` | Window size in percent (or drag the bottom-right corner grip; right-click it for 100%) |
 | `/aph reset` | Re-centre the window at normal size |
 
