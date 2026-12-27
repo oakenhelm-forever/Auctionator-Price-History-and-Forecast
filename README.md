@@ -39,8 +39,8 @@ A keybinding is available under *Key Bindings → AddOns*.
 - **Price:** the lowest buyout Auctionator saw that day; history exists only for days that were scanned.
 - **Trend / Linear forecast:** least-squares fit on log price over the selected range, reported as % per week; "weak" means R² < 0.3.
 - **ARIMA:** p ∈ 0–2, q ∈ 0–1, d chosen by a KPSS test, fitted by conditional least squares and selected by AICc; needs 14+ days, otherwise falls back to Linear.
-- **Trade deals:** trade goods listed at least 15% under their 14-day median lowest buyout (5+ days of history), ranked by profit if resold at the median after the 5% AH cut. Other categories, recipes included, are skipped by an instant item-class check before any price work, and your own auctions and deals worth under 1g are left out.
-- **Signal:** "buy" when the price is 10%+ under its 30-day average and in the cheapest 30% of days; "sell" is the reverse.
+- **Trade deals:** trade goods listed at least 15% under their 14-day median lowest buyout (5+ days of history), ranked by profit if resold at the median after the 5% AH cut. Other categories, recipes included, are skipped by an instant item-class check before any price work, and your own auctions and deals worth under 1g are left out. Each deal shows its 14-day trend; "Skip falling markets" (on by default) hides items whose price is sliding.
+- **Signal:** price level ("cheap" = 10%+ under its 30-day average and in the cheapest 30% of days; "pricey" is the reverse) plus direction: a log-linear line through the daily lows of the last 14 and 7 days. "Falling" or "rising" means 8%+ over 14 days with a line fit of r² ≥ 0.3. Cheap and falling reads "Cheap, but falling: cautious"; cheap after a fall that has levelled off this week reads "Cheap, may have bottomed"; pricey and 8%+ off this week's peak reads "Pricey, starting to drop: sell now". Hover the signal for both trend figures.
 - **Profit:** sales minus AH cut, purchases and lost deposits. Sales count when you collect the gold from the mailbox; unsold stock counts as spent.
 
 ## Your data

@@ -9,7 +9,7 @@ local DEFAULTS = {
   model = "linear", ma = { [7] = true, [14] = false, [30] = true, [90] = false },
   showPurchases = true, tooltipShift = false, tooltipBuys = true, purchases = {},
   trackerPeriod = 30, trackerView = "overview", ledger = {},
-  dealDisc = 0.20, dealSort = "profit",
+  dealDisc = 0.20, dealSort = "profit", dealSkipFalling = true,
   style = { preset = "game", panel = "black", grid = "major", border = false, ticks = true, fill = true,
             points = "none", width = "normal", palette = "classic", font = "game", titles = false,
             legend = "off", band = "shaded", supply = true, reset = true },
@@ -1282,6 +1282,38 @@ local function BuildChartPage(page)
     val:SetJustifyH("RIGHT")
     statLabels[def[1]], statRows[def[1]] = lbl, val
   end
+  -- hovering the signal explains it: level plus the 14- and 7-day direction behind it
+  local sigHover = CreateFrame("Frame", nil, page)
+  sigHover:SetPoint("TOPLEFT", statLabels.signal, "TOPLEFT", -2, 2)
+  sigHover:SetPoint("BOTTOMRIGHT", statRows.signal, "BOTTOMRIGHT", 2, -2)
+  sigHover:EnableMouse(true)
+  sigHover:SetScript("OnEnter", function(self)
+    if not statRows.signal:IsShown() then return end
+    local ins = state.hist and #state.hist > 0 and ns.Insights(state.hist)
+    if not ins then return end
+    GameTooltip:SetOwner(self, "ANCHOR_LEFT")
+    GameTooltip:AddLine("Signal", 1, 1, 1)
+    GameTooltip:AddLine("Price level: vs the 30-day average and its rank among all recorded days. " ..
+      "Direction: a straight line through the daily lows of the last 14 and 7 days.", 0.8, 0.8, 0.8, true)
+    GameTooltip:AddLine(" ")
+    local function TrendLine(label, t)
+      if not t then
+        GameTooltip:AddDoubleLine(label, "|cff808080not enough scans|r", 0.8, 0.8, 0.8)
+        return
+      end
+      local tag = ns.Falling(t) and " |cffff6050falling|r" or
+        ((t.chg >= ns.TREND_MOVE and t.r2 >= ns.TREND_FIT) and " |cff40ff40rising|r" or
+        (t.r2 < ns.TREND_FIT and " |cff808080no clear line|r" or ""))
+      GameTooltip:AddDoubleLine(label, string.format("%+.0f%%%s", t.chg * 100, tag), 0.8, 0.8, 0.8, 1, 1, 1)
+    end
+    TrendLine("14-day trend", ins.t14)
+    TrendLine("7-day trend", ins.t7)
+    GameTooltip:AddLine(string.format("Falling or rising means %d%%+ over 14 days on a reasonably steady line.",
+      ns.TREND_MOVE * 100), 0.5, 0.5, 0.5, true)
+    GameTooltip:Show()
+  end)
+  sigHover:SetScript("OnLeave", function() GameTooltip:Hide() end)
+
   local selectBtn = FlatButton(page, "Select stats", 84)
   selectBtn:SetPoint("TOPLEFT", page, "TOPLEFT", SIDE_X, PLOT_TOP + 2)
   selectBtn.tip = { "Select stats", "Choose which numbers appear in this column." }
@@ -2186,9 +2218,37 @@ do
     dealsUI.status:SetPoint("RIGHT", cap, "LEFT", -8, 0)
     if dealsUI.status.SetWordWrap then dealsUI.status:SetWordWrap(false) end
 
-    local cols = { { "Item", 236, "LEFT" }, { "Qty", 54, "RIGHT" }, { "Price each", 104, "RIGHT" },
-                   { "Usual (14d)", 104, "RIGHT" }, { "Below", 64, "RIGHT" }, { "Est. profit", 116, "RIGHT" } }
+    local cols = { { "Item", 212, "LEFT" }, { "Qty", 46, "RIGHT" }, { "Price each", 96, "RIGHT" },
+                   { "Usual (14d)", 96, "RIGHT" }, { "Below", 58, "RIGHT" }, { "14d trend", 74, "RIGHT" },
+                   { "Est. profit", 112, "RIGHT" } }
     dealsUI.rows, dealsUI.footer = TrackerTable(page, -98, cols, DEAL_ROWS)
+    dealsUI.footer:SetWidth(520)
+    if dealsUI.footer.SetWordWrap then dealsUI.footer:SetWordWrap(false) end
+    -- hide items whose price has been sliding for two weeks: "cheap" there often means "still falling"
+    local skip = CreateFrame("CheckButton", nil, page, "UICheckButtonTemplate")
+    skip:SetSize(20, 20)
+    skip:SetPoint("TOPLEFT", page, "TOPLEFT", 22 + 540, -98 - 18 - DEAL_ROWS * 17 + 3)
+    local skipText = skip.text or skip.Text
+    if not skipText then
+      skipText = skip:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+      skipText:SetPoint("LEFT", skip, "RIGHT", 2, 0)
+    end
+    skipText:SetFontObject("GameFontHighlightSmall")
+    skipText:SetText("Skip falling markets")
+    skip:SetChecked(db.dealSkipFalling)
+    skip:SetScript("OnClick", function(self)
+      db.dealSkipFalling = self:GetChecked() and true or false
+      dealsUI.offset = 0; RedrawDeals()
+    end)
+    skip:SetScript("OnEnter", function(self)
+      GameTooltip:SetOwner(self, "ANCHOR_TOP")
+      GameTooltip:AddLine("Skip falling markets", 1, 1, 1)
+      GameTooltip:AddLine(string.format("Hide items whose price has fallen %d%% or more over the last 14 days on a steady downward line. " ..
+        "Those often look cheap only because the market is still dropping.", ns.TREND_MOVE * 100), 0.8, 0.8, 0.8, true)
+      GameTooltip:Show()
+    end)
+    skip:SetScript("OnLeave", function() GameTooltip:Hide() end)
+    dealsUI.skip = skip
     for _, row in ipairs(dealsUI.rows) do
       row:SetScript("OnClick", function(self) if self.deal then OpenDeal(self.deal[1]) end end)
       row:SetScript("OnEnter", function(self)
@@ -2205,6 +2265,11 @@ do
         GameTooltip:AddDoubleLine("Cheapest listing", ns.Money(r[2]), 0.8, 0.8, 0.8)
         GameTooltip:AddDoubleLine("14-day median", ns.Money(r[4]), 0.8, 0.8, 0.8)
         GameTooltip:AddDoubleLine("Listed 15%+ below median", tostring(r[3]), 0.8, 0.8, 0.8, 1, 1, 1)
+        local chg = dealsUI.Trend(r[1])
+        if chg then
+          GameTooltip:AddDoubleLine("14-day trend", string.format("%+.0f%%%s", chg * 100,
+            dealsUI.FallingID(r[1]) and " (falling)" or ""), 0.8, 0.8, 0.8)
+        end
         GameTooltip:AddDoubleLine("Est. profit if resold at median", ns.Money(r[5]), 0.4, 1, 0.4)
         GameTooltip:AddLine("After the 5% AH cut, before deposits. Prices may have changed since the scan.", 0.5, 0.5, 0.5, true)
         GameTooltip:AddLine("Click to open its chart" .. (AHOpen() and " and search for it." or "."), 0.5, 0.5, 0.5)
@@ -2216,6 +2281,34 @@ do
     dealsUI.empty:SetPoint("TOPLEFT", page, "TOPLEFT", 22, -124)
     dealsUI.empty:SetWidth(700)
     dealsUI.empty:SetJustifyH("LEFT")
+    local nameWatch, namePending = CreateFrame("Frame"), false
+    nameWatch:SetScript("OnEvent", function()
+      if namePending then return end
+      namePending = true
+      C_Timer.After(0.25, function() namePending = false; if page:IsVisible() then RedrawDeals() end end)
+    end)
+    page:HookScript("OnShow", function() nameWatch:RegisterEvent("GET_ITEM_INFO_RECEIVED") end)
+    page:HookScript("OnHide", function() nameWatch:UnregisterEvent("GET_ITEM_INFO_RECEIVED") end)
+    if page:IsVisible() then nameWatch:RegisterEvent("GET_ITEM_INFO_RECEIVED") end
+
+    -- 14-day trend per item, worked out once a day from Auctionator's table
+    local trendCache, trendDay = {}, nil
+    function dealsUI.Trend(id)
+      local today = ns.Today()
+      if trendDay ~= today then trendCache, trendDay = {}, today end
+      local t = trendCache[id]
+      if t == nil then
+        local chg, r2 = ns.DealTrend(id, today)
+        t = chg and { chg, r2 } or false
+        trendCache[id] = t
+      end
+      if t then return t[1], t[2] end
+    end
+    function dealsUI.FallingID(id)
+      local chg, r2 = dealsUI.Trend(id)
+      return chg and ns.Falling({ chg = chg, r2 = r2 })
+    end
+
     page:EnableMouseWheel(true)
     page:SetScript("OnMouseWheel", function(_, delta)
       dealsUI.offset = (dealsUI.offset or 0) - delta * 3
@@ -2257,11 +2350,16 @@ do
     for _, b in ipairs(dealsUI.discButtons) do b:SetActive(b.disc == minDisc) end
     for _, b in ipairs(dealsUI.sortButtons) do b:SetActive(b.sort == sortKey) end
     local last = db.lastDeals
-    local list = {}
+    local list, skipped = {}, 0
+    local skipFalling = db.dealSkipFalling
+    if dealsUI.skip then dealsUI.skip:SetChecked(skipFalling) end
     if last and last.rows then
       for _, r in ipairs(last.rows) do
         -- re-checked here too, so a list saved by an older version drops its non-trade goods
-        if 1 - r[2] / r[4] >= minDisc - 1e-9 and IsTradeGood(r[1]) then list[#list + 1] = r end
+        if 1 - r[2] / r[4] >= minDisc - 1e-9 and IsTradeGood(r[1]) then
+          if skipFalling and dealsUI.FallingID(r[1]) then skipped = skipped + 1
+          else list[#list + 1] = r end
+        end
       end
       if sortKey == "disc" then
         table.sort(list, function(a, b) return (1 - a[2] / a[4]) > (1 - b[2] / b[4]) end)
@@ -2281,7 +2379,14 @@ do
         c[3]:SetText(ns.Money(r[2]))
         c[4]:SetText(ns.Money(r[4]))
         c[5]:SetText(string.format("|cff40ff40%d%%|r", math.floor((1 - r[2] / r[4]) * 100 + 0.5)))
-        c[6]:SetText(ns.Money(r[5]))
+        local chg = dealsUI.Trend(r[1])
+        if chg then
+          local col = dealsUI.FallingID(r[1]) and "ffff6050" or (chg >= ns.TREND_MOVE and "ff40ff40" or "ffb0b0b0")
+          c[6]:SetText(string.format("|c%s%+.0f%%|r", col, chg * 100))
+        else
+          c[6]:SetText("|cff808080-|r")
+        end
+        c[7]:SetText(ns.Money(r[5]))
         row.deal = r
         row:Show()
       else
@@ -2297,17 +2402,19 @@ do
         "(herbs, ore, cloth, leather, elemental and other crafting materials) listed at least 20% under their 14-day " ..
         "median price from Auctionator's history; items need 5+ days of history."
     elseif n == 0 then
-      msg = "No trade goods at this discount in the last scan. Try a lower threshold or scan again later."
+      msg = skipped > 0
+        and string.format("All %d trade goods at this discount are in falling markets. Untick \"Skip falling markets\" to see them.", skipped)
+        or "No trade goods at this discount in the last scan. Try a lower threshold or scan again later."
     end
     dealsUI.empty:SetText(msg or "")
     dealsUI.empty:SetShown(msg ~= nil)
     if last then
       local ago = time() - last.t
-      dealsUI.footer:SetText(string.format("Top %d trade goods from %s auctions scanned %s%s. Estimated profit = resell at the 14-day " ..
-        "median after the 5%% AH cut, before deposits.%s", n, last.n or "?",
+      dealsUI.footer:SetText(string.format("%d deals from %s auctions, scanned %s%s%s%s", n, last.n or "?",
         ago < 3600 and (math.floor(ago / 60) .. " min ago") or date("%b %d %H:%M", last.t),
-        last.src == "Auctionator" and " (from Auctionator's scan)" or "",
-        n > DEAL_ROWS and " Scroll for more." or ""))
+        last.src == "Auctionator" and " by Auctionator" or "",
+        skipped > 0 and string.format(", %d falling hidden", skipped) or "",
+        n > DEAL_ROWS and ". Scroll for more." or "."))
     else
       dealsUI.footer:SetText("")
     end
