@@ -827,10 +827,71 @@ end
 ---------------------------------------------------------------------------
 -- Where the current price sits in its history
 ---------------------------------------------------------------------------
-function ns.Signal(vs30, percentile, n)
+-- Recent direction: a straight line through log(lowest buyout) over the last `days` days.
+-- Returns the fitted change across the whole window (-0.18 = down 18%) and how well the
+-- line fits (r², 0..1), or nil without enough scans. Reads from parallel arrays.
+ns.TREND_MOVE, ns.TREND_FIT = 0.08, 0.30 -- "falling"/"rising": 8%+ over 14 days, line fits r² >= 0.3
+ns.TREND_MOVE7 = 0.03                     -- "still falling" over the last 7 days
+ns.TREND_DROP7 = 0.05                     -- a pricey item "starting to drop": 5%+ down this week
+local function FitTrend(xs, ys, n, days)
+  if n < 4 then return nil end
+  local sx, sy = 0, 0
+  for i = 1, n do sx, sy = sx + xs[i], sy + ys[i] end
+  local mx, my = sx / n, sy / n
+  local sxx, sxy, syy = 0, 0, 0
+  for i = 1, n do
+    local dx, dy = xs[i] - mx, ys[i] - my
+    sxx, sxy, syy = sxx + dx * dx, sxy + dx * dy, syy + dy * dy
+  end
+  if sxx == 0 then return nil end
+  local b = sxy / sxx
+  local r2 = syy > 0 and (sxy * sxy) / (sxx * syy) or 1
+  return math.exp(b * (days - 1)) - 1, r2
+end
+
+local tx, ty = {}, {}
+-- trend from a history array ({day, low} entries, oldest first)
+local function HistTrend(hist, days, today, minN)
+  local n, cutoff, peak = 0, today - days, 0
+  for i = #hist, 1, -1 do
+    local e = hist[i]
+    if e.day <= cutoff then break end
+    if e.low and e.low > 0 then
+      n = n + 1; tx[n], ty[n] = e.day, math.log(e.low)
+      if e.low > peak then peak = e.low end
+    end
+  end
+  if n < minN then return nil end
+  local chg, r2 = FitTrend(tx, ty, n, days)
+  return chg and { chg = chg, r2 = r2, n = n, peak = peak } or nil
+end
+
+local function Falling(t) return t and t.chg <= -ns.TREND_MOVE and t.r2 >= ns.TREND_FIT end
+local function Rising(t) return t and t.chg >= ns.TREND_MOVE and t.r2 >= ns.TREND_FIT end
+ns.Falling = Falling
+
+-- level (vs 30-day average and rank among all days) plus direction (14- and 7-day trends)
+function ns.Signal(vs30, percentile, n, t14, t7, price)
   if not (vs30 and percentile and n and n >= 5) then return nil end
-  if vs30 <= -0.10 and percentile <= 0.30 then return "Cheap: good time to buy", "ff40ff40" end
-  if vs30 >= 0.10 and percentile >= 0.70 then return "Pricey: good time to sell", "ffff9933" end
+  local down, up = Falling(t14), Rising(t14)
+  if vs30 <= -0.10 and percentile <= 0.30 then
+    if down then
+      if t7 and t7.chg > -ns.TREND_MOVE7 then return "Cheap, may have bottomed", "ffa0e070" end
+      return "Cheap, but falling: cautious", "ffffd100"
+    end
+    return "Cheap: good time to buy", "ff40ff40"
+  end
+  if vs30 >= 0.10 and percentile >= 0.70 then
+    -- a clear fall this week counts too: after a spike the 14-day line can still look flat
+    -- or the price is well off this week's peak (a 4-day slide after a spike nets out flat on a line)
+    local drop7 = t7 and ((t7.chg <= -ns.TREND_DROP7 and t7.r2 >= ns.TREND_FIT)
+      or (price and t7.peak and price <= t7.peak * (1 - ns.TREND_MOVE)))
+    if down or drop7 then return "Pricey, starting to drop: sell now", "ffff9933" end
+    if up then return "Pricey, still rising: sell or wait", "ffff9933" end
+    return "Pricey: good time to sell", "ffff9933"
+  end
+  if down then return "Normal, trending down", "ffcccccc" end
+  if up then return "Normal, trending up", "ffcccccc" end
   return "Around normal", "ffcccccc"
 end
 
@@ -850,7 +911,7 @@ function ns.PriceStanding(ins, price)
   while j <= n and lows[j] == price do j = j + 1 end
   local pct = (below + 0.5 * (j - lo)) / n
   local vs30 = ins.avg30 and (price - ins.avg30) / ins.avg30
-  local sig, col = ns.Signal(vs30, pct, n)
+  local sig, col = ns.Signal(vs30, pct, n, ins.t14, ins.t7, price)
   return pct, vs30, sig, col
 end
 
@@ -878,7 +939,9 @@ local function InsightsRaw(hist)
   if ins.avg30 then ins.vs30 = (ins.current - ins.avg30) / ins.avg30 end
 
   ins.sorted, ins.n = lows, n
-  ins.signal, ins.signalColor = ns.Signal(ins.vs30, ins.percentile, n)
+  ins.t14 = HistTrend(hist, 14, today, 5)
+  ins.t7 = HistTrend(hist, 7, today, 4)
+  ins.signal, ins.signalColor = ns.Signal(ins.vs30, ins.percentile, n, ins.t14, ins.t7, ins.current)
 
   local function AvailMean(fromExcl, toIncl)
     local s, c = 0, 0
@@ -903,6 +966,24 @@ end
 ---------------------------------------------------------------------------
 local refScratch = {}
 ns.DEAL_DAYS, ns.DEAL_MIN_DAYS = 14, 5
+
+-- 14-day trend for a deal, read from Auctionator's table like DealReference.
+-- Returns change (-0.18 = falling 18%) and fit, or false without 5+ scans in the window.
+function ns.DealTrend(itemID, today)
+  local raw = Auctionator and Auctionator.Database and Auctionator.Database.db
+  local entry = type(raw) == "table" and raw[tostring(itemID)]
+  local src = type(entry) == "table" and ((type(entry.l) == "table" and entry.l) or (type(entry.h) == "table" and entry.h))
+  if not src then return false end
+  local n, cutoff = 0, today - 14
+  for k, v in pairs(src) do
+    local d, p = tonumber(k), tonumber(v)
+    if d and d > cutoff and p and p > 0 then n = n + 1; tx[n], ty[n] = d, math.log(p) end
+  end
+  if n < 5 then return false end
+  local chg, r2 = FitTrend(tx, ty, n, 14)
+  if not chg then return false end
+  return chg, r2
+end
 
 function ns.DealReference(itemID, today)
   local raw = Auctionator and Auctionator.Database and Auctionator.Database.db
