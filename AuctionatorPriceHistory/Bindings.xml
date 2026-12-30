@@ -1,0 +1,5 @@
+<Bindings>
+  <Binding name="AUCTIONATORPRICEHISTORY_SHOW" header="AUCTIONATORPRICEHISTORY" category="ADDONS">
+    AuctionatorPriceHistory_ShowHovered()
+  </Binding>
+</Bindings>

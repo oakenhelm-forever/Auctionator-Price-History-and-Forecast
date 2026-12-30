@@ -1,0 +1,15 @@
+## Interface: 16001
+## Title: Auctionator Price History
+## Notes: Price history chart, trend and 7-day forecast from Auctionator's scan data. /aph
+## Author: You
+## Version: 1.14.1
+## IconTexture: Interface\AddOns\AuctionatorPriceHistory\Media\Icon
+## AddonCompartmentFunc: AuctionatorPriceHistory_OnCompartmentClick
+## AddonCompartmentFuncOnEnter: AuctionatorPriceHistory_OnCompartmentEnter
+## AddonCompartmentFuncOnLeave: AuctionatorPriceHistory_OnCompartmentLeave
+## Dependencies: Auctionator
+## Group: AuctionatorPriceHistory
+## SavedVariables: AuctionatorPriceHistoryDB
+
+Core.lua
+UI.lua
