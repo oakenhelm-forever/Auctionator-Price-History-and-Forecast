@@ -1,0 +1,10 @@
+# Two addons in one download: the main addon and its load-on-demand options.
+package-as: AuctionatorPriceHistory
+
+move-folders:
+  AuctionatorPriceHistory/AuctionatorPriceHistory: AuctionatorPriceHistory
+  AuctionatorPriceHistory/AuctionatorPriceHistory_Options: AuctionatorPriceHistory_Options
+
+ignore:
+  - README.md
+  - pkgmeta.yaml
