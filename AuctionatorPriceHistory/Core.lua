@@ -27,8 +27,18 @@ function ns.DayToTime(day)
   return ns.ScanDay0() + day * ns.DAY
 end
 
-function ns.DayLabel(day, fmt)
-  return date(fmt or "%b %d", ns.DayToTime(day) + 12 * 3600)
+-- Date style (set from the options): short = "Dec 28", long = with weekday and year
+local DATE_STYLES = {
+  mon = { short = "%b %d", day = "%a %b %d", long = "%A, %b %d %Y" },
+  us  = { short = "%m/%d", day = "%a %m/%d", long = "%A, %m/%d/%Y" },
+  eu  = { short = "%d/%m", day = "%a %d/%m", long = "%A, %d/%m/%Y" },
+}
+ns.dateStyle = DATE_STYLES.mon
+function ns.SetDateStyle(key) ns.dateStyle = DATE_STYLES[key] or DATE_STYLES.mon end
+-- kind: nil/"short", "day" or "long"
+function ns.DateText(t, kind) return date(ns.dateStyle[kind or "short"], t) end
+function ns.DayLabel(day, kind)
+  return ns.DateText(ns.DayToTime(day) + 12 * 3600, kind)
 end
 
 ---------------------------------------------------------------------------
@@ -43,20 +53,37 @@ local function Commas(n)
   return (out:gsub("^,", ""))
 end
 
+-- Money style (set from the options): full = "12g 40s", short = "12.4g", icons = coin pictures
+local ICON_G = "|TInterface\\MoneyFrame\\UI-GoldIcon:0:0:1:0|t"
+local ICON_S = "|TInterface\\MoneyFrame\\UI-SilverIcon:0:0:1:0|t"
+local ICON_C = "|TInterface\\MoneyFrame\\UI-CopperIcon:0:0:1:0|t"
+local moneyStyle = "full"
+function ns.SetMoneyStyle(key) moneyStyle = key end
+
+local function Trim(x) return (x:gsub("0+$", ""):gsub("%.$", "")) end
+
 function ns.Money(copper)
   if not copper then return "|cff808080-|r" end
   copper = math.floor(copper + 0.5)
   local g = math.floor(copper / 10000)
   local s = math.floor((copper % 10000) / 100)
   local c = copper % 100
-  if g >= 100 then
-    return Commas(g) .. G
-  elseif g > 0 then
-    return string.format("%d%s %d%s", g, G, s, S)
-  elseif s > 0 then
-    return string.format("%d%s %d%s", s, S, c, C)
+  if moneyStyle == "short" then
+    if g >= 100 then return Commas(g) .. G end
+    if g > 0 then return Trim(string.format(g >= 10 and "%.1f" or "%.2f", copper / 10000)) .. G end
+    if s > 0 then return Trim(string.format("%.1f", copper / 100)) .. S end
+    return c .. C
   end
-  return string.format("%d%s", c, C)
+  local cg, cs, cc = G, S, C
+  if moneyStyle == "icons" then cg, cs, cc = ICON_G, ICON_S, ICON_C end
+  if g >= 100 then
+    return Commas(g) .. cg
+  elseif g > 0 then
+    return string.format("%d%s %d%s", g, cg, s, cs)
+  elseif s > 0 then
+    return string.format("%d%s %d%s", s, cs, c, cc)
+  end
+  return string.format("%d%s", c, cc)
 end
 
 -- Value tags: compact but precise (4.66g, 12.4s)

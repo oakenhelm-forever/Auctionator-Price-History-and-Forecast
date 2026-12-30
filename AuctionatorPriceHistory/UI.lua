@@ -10,6 +10,9 @@ local DEFAULTS = {
   showPurchases = true, tooltipShift = false, tooltipBuys = true, purchases = {},
   trackerPeriod = 30, trackerView = "overview", ledger = {},
   dealDisc = 0.20, dealSort = "profit", dealSkipFalling = true,
+  -- looks: window skin, background opacity, text, numbers, dates, minimap icon, chart colours
+  skin = "game", bgAlpha = 1, font = "game", textSize = 1, money = "full", dateFmt = "mon",
+  minimapIcon = "addon", openRange = "last", colors = {},
   style = { preset = "game", panel = "black", grid = "major", border = false, ticks = true, fill = true,
             points = "none", width = "normal", palette = "classic", font = "game", titles = false,
             legend = "off", band = "shaded", supply = true, reset = true },
@@ -22,7 +25,22 @@ local CONTENT_TOP = -92
 local PLOT_X, PLOT_TOP = 66, -100
 local PLOT_W, PLOT_H = 410, 236
 local SIDE_X = PLOT_X + PLOT_W + 64
-local FONT_SMALL = "GameFontHighlightSmall"
+-- The addon's text uses its own copies of the game's font objects, so a font or text-size
+-- choice is applied to these seven objects instead of to every piece of text.
+local FONT_TEMPLATES = { "GameFontHighlightSmall", "GameFontDisableSmall", "GameFontNormalSmall", "GameFontNormal",
+                         "GameFontHighlight", "GameFontDisable", "GameFontNormalLarge" }
+local FONT_OBJ = {}
+for _, tpl in ipairs(FONT_TEMPLATES) do
+  local base = _G[tpl]
+  if CreateFont and base then
+    local f = CreateFont("APH_" .. tpl)
+    if f.CopyFontObject then f:CopyFontObject(base) end
+    FONT_OBJ[tpl] = f
+  end
+end
+local function Fnt(tpl) return FONT_OBJ[tpl] and ("APH_" .. tpl) or tpl end
+local Looks = {} -- customisation helpers, filled in further down (one table keeps the file under Lua's 200-locals limit)
+local FONT_SMALL = Fnt("GameFontHighlightSmall")
 
 local COL = {
   price    = { 1.00, 0.80, 0.20, 1.0 },
@@ -125,6 +143,7 @@ local function EnsureDB()
       db[k] = v
     end
   end
+  Looks.ApplyLooks()
 end
 
 -- Your recorded AH purchases for an item (newest last), if shown
@@ -282,7 +301,7 @@ local function CleanFont()
     cleanFont = false
     if CreateFont then
       local f = CreateFont("AuctionatorPriceHistoryCleanFont")
-      local ok, res = pcall(f.SetFont, f, MEDIA .. "LiberationSans-Regular.ttf", 10, "")
+      local ok, res = pcall(f.SetFont, f, MEDIA .. "LiberationSans-Regular.ttf", 10 * (db and db.textSize or 1), "")
       if ok and res ~= false then cleanFont = f end
     end
   end
@@ -416,11 +435,11 @@ local function BuildRows(parent, defs, top, spacing)
   for i, def in ipairs(defs) do
     local y = top - (i - 1) * spacing
     if def[1] == "-" then
-      local h = parent:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+      local h = parent:CreateFontString(nil, "OVERLAY", Fnt("GameFontNormal"))
       h:SetPoint("TOPLEFT", parent, "TOPLEFT", SIDE_X, y)
       h:SetText(def[2])
     else
-      local lbl = parent:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+      local lbl = parent:CreateFontString(nil, "OVERLAY", Fnt("GameFontNormalSmall"))
       lbl:SetPoint("TOPLEFT", parent, "TOPLEFT", SIDE_X, y)
       lbl:SetText(def[2])
       local val = parent:CreateFontString(nil, "OVERLAY", FONT_SMALL)
@@ -554,10 +573,10 @@ function ToggleStatPicker()
     bg:SetPoint("TOPLEFT", 1, -1)
     bg:SetPoint("BOTTOMRIGHT", -1, 1)
     bg:SetColorTexture(0.06, 0.06, 0.08, 0.97)
-    local title = pk:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+    local title = pk:CreateFontString(nil, "OVERLAY", Fnt("GameFontNormal"))
     title:SetPoint("TOPLEFT", 12, -10)
     title:SetText("Stats to show")
-    local hint = pk:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+    local hint = pk:CreateFontString(nil, "OVERLAY", Fnt("GameFontDisableSmall"))
     hint:SetPoint("TOPRIGHT", -28, -12)
     local close = CreateFrame("Button", nil, pk, "UIPanelCloseButton")
     close:SetPoint("TOPRIGHT", 2, 2)
@@ -578,10 +597,10 @@ function ToggleStatPicker()
       cb:SetPoint("TOPLEFT", 9, y)
       local text = cb.text or cb.Text
       if not text then
-        text = cb:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+        text = cb:CreateFontString(nil, "OVERLAY", Fnt("GameFontHighlightSmall"))
         text:SetPoint("LEFT", cb, "RIGHT", 2, 0)
       end
-      text:SetFontObject("GameFontHighlightSmall")
+      text:SetFontObject(Fnt("GameFontHighlightSmall"))
       text:SetText(def[2])
       cb:SetScript("OnClick", function(self)
         local on = self:GetChecked()
@@ -662,7 +681,7 @@ local function UpdateStats(s, ins, winAvg)
   if buys then
     local b = buys[#buys]
     v.buy = ns.MoneyTag(b.u) .. (b.q and b.q > 1 and (" x" .. b.q) or "") ..
-      " |cff808080" .. date("%b %d", b.t) .. "|r"
+      " |cff808080" .. ns.DateText(b.t) .. "|r"
     v.buyVs = ns.Pct((cur - b.u) / b.u)
   end
   v.range = ns.Money(s.low) .. " / " .. ns.Money(s.high)
@@ -720,8 +739,14 @@ local function ApplyStyle()
   SetRGB(COL.buyLine, P.buy, 0.45)
   SetRGB(COL.week, P.week, 1)
   for span, c in pairs(P.ma) do SetRGB(MA_COL[span], c, 0.95) end
+  -- your own colours, on top of the palette
+  local own = db.colors
+  if own.price then SetRGB(COL.price, own.price, 1); SetRGB(COL.area, own.price) end
+  if own.forecast then SetRGB(COL.forecast, own.forecast, 1); SetRGB(COL.band, own.forecast, P.bandA) end
+  if own.buy then SetRGB(COL.buy, own.buy, 1); SetRGB(COL.buyLine, own.buy, 0.45) end
+  for _, span in ipairs(MA_SPANS) do local c = own["ma" .. span]; if c then SetRGB(MA_COL[span], c, 0.95) end end
   local panel = PANELS[st.panel] or PANELS.black
-  SetRGB(COL.plotBg, panel, panel[4])
+  SetRGB(COL.plotBg, panel, panel[4] * (db.bgAlpha or 1))
   if chart.bg then chart.bg:SetColorTexture(COL.plotBg[1], COL.plotBg[2], COL.plotBg[3], COL.plotBg[4]) end
   if chart.border then
     if st.border then chart.border:SetColorTexture(0.70, 0.71, 0.76, 0.85)
@@ -1038,7 +1063,7 @@ local function RedrawChart()
     local ly = Y(last.u)
     Dashed(0, ly, PLOT_W, ly, COL.buyLine, 1, -1, 10, 5)
     local lastD = BuyDay(last)
-    local text = "your buy " .. ns.MoneyTag(last.u) .. (lastD < xMin and ("  (" .. date("%b %d", last.t) .. ")") or "")
+    local text = "your buy " .. ns.MoneyTag(last.u) .. (lastD < xMin and ("  (" .. ns.DateText(last.t) .. ")") or "")
     Label(text, "BOTTOMLEFT", "BOTTOMLEFT", 4, math.min(ly + 2, PLOT_H - 12), COL.buy[1], COL.buy[2], COL.buy[3])
   end
 
@@ -1163,14 +1188,14 @@ local function OnPlotUpdate(self)
   chart.yTag.text:SetText(ns.MoneyTag(value))
   chart.yTag:SetWidth(chart.yTag.text:GetStringWidth() + 10)
   chart.yTag:ClearAllPoints(); chart.yTag:SetPoint("RIGHT", self, "BOTTOMLEFT", -2, best.y); chart.yTag:Show()
-  chart.xTag.text:SetText(ns.DayLabel(day, "%a %b %d"))
+  chart.xTag.text:SetText(ns.DayLabel(day, "day"))
   chart.xTag:SetWidth(chart.xTag.text:GetStringWidth() + 10)
   chart.xTag:ClearAllPoints(); chart.xTag:SetPoint("TOP", self, "BOTTOMLEFT", best.x, -2); chart.xTag:Show()
 
   GameTooltip:SetOwner(self, "ANCHOR_CURSOR_RIGHT", 16, 0)
   if best.kind == "price" then
     local e = best.entry
-    GameTooltip:AddLine(ns.DayLabel(e.day, "%A, %b %d %Y"), 1, 1, 1)
+    GameTooltip:AddLine(ns.DayLabel(e.day, "long"), 1, 1, 1)
     GameTooltip:AddDoubleLine("Lowest buyout", ns.Money(e.low), 1, 0.8, 0.2)
     if e.high and e.high ~= e.low then GameTooltip:AddDoubleLine("Highest seen", ns.Money(e.high), 0.7, 0.7, 0.7) end
     if e.available then GameTooltip:AddDoubleLine("Listed", tostring(e.available), 0.7, 0.7, 0.7, 1, 1, 1) end
@@ -1198,7 +1223,7 @@ local function OnPlotUpdate(self)
   elseif best.kind == "buy" then
     local b = best.entry
     GameTooltip:AddLine("You bought", COL.buy[1], COL.buy[2], COL.buy[3])
-    GameTooltip:AddDoubleLine(date("%A, %b %d %Y", b.t), date("%H:%M", b.t), 1, 1, 1, 0.7, 0.7, 0.7)
+    GameTooltip:AddDoubleLine(ns.DateText(b.t, "long"), date("%H:%M", b.t), 1, 1, 1, 0.7, 0.7, 0.7)
     GameTooltip:AddDoubleLine("Price each", ns.Money(b.u), 0.8, 0.8, 0.8)
     if b.q and b.q > 1 then
       GameTooltip:AddDoubleLine("Quantity", tostring(b.q), 0.8, 0.8, 0.8, 1, 1, 1)
@@ -1210,7 +1235,7 @@ local function OnPlotUpdate(self)
     end
     if b.c then GameTooltip:AddLine("Character: " .. b.c, 0.5, 0.5, 0.5) end
   else
-    GameTooltip:AddLine("Forecast  " .. ns.DayLabel(best.day, "%A, %b %d"), 0.35, 0.9, 0.55)
+    GameTooltip:AddLine("Forecast  " .. ns.DayLabel(best.day, "day"), 0.35, 0.9, 0.55)
     GameTooltip:AddDoubleLine("Expected", ns.Money(best.mid), 0.8, 0.8, 0.8)
     GameTooltip:AddDoubleLine("95% range", ns.Money(best.lo) .. " - " .. ns.Money(best.hi), 0.8, 0.8, 0.8)
     GameTooltip:AddLine(chart.modelName or "", 0.5, 0.5, 0.5)
@@ -1269,14 +1294,14 @@ local function BuildChartPage(page)
   chart.dot:SetColorTexture(unpack(COL.plotBg))
   chart.yTag, chart.xTag = MakeTag(plot), MakeTag(plot)
 
-  chart.noteFS = page:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+  chart.noteFS = page:CreateFontString(nil, "OVERLAY", Fnt("GameFontDisableSmall"))
   chart.noteFS:SetPoint("TOPLEFT", plot, "BOTTOMLEFT", 0, -24)
 
   -- stats column: a "Select stats" button, then only the stats you've chosen, packed together
   statRows, statLabels = {}, {}
   chart.statsPage = page
   for _, def in ipairs(STAT_DEFS) do
-    local lbl = page:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    local lbl = page:CreateFontString(nil, "OVERLAY", Fnt("GameFontNormalSmall"))
     lbl:SetText(def[2])
     local val = page:CreateFontString(nil, "OVERLAY", FONT_SMALL)
     val:SetJustifyH("RIGHT")
@@ -1326,7 +1351,7 @@ local function BuildChartPage(page)
   bar:SetPoint("BOTTOMLEFT", plot, "TOPLEFT", -50, 8)
 
   local function Caption(text, anchor, x)
-    local fs = bar:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+    local fs = bar:CreateFontString(nil, "OVERLAY", Fnt("GameFontDisableSmall"))
     fs:SetPoint("LEFT", anchor, anchor == bar and "LEFT" or "RIGHT", x, 0)
     fs:SetText(text)
     return fs
@@ -1524,7 +1549,7 @@ local function TrackerTable(parent, top, cols, rowsN)
   local x0 = 22
   local x = x0
   for _, c in ipairs(cols) do
-    local h = parent:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    local h = parent:CreateFontString(nil, "OVERLAY", Fnt("GameFontNormalSmall"))
     h:SetPoint("TOPLEFT", parent, "TOPLEFT", x, top)
     h:SetWidth(c[2]); h:SetJustifyH(c[3]); h:SetText(c[1])
     x = x + c[2]
@@ -1551,7 +1576,7 @@ local function TrackerTable(parent, top, cols, rowsN)
     row.cells = {}
     local cx = 4
     for ci, c in ipairs(cols) do
-      local fs = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+      local fs = row:CreateFontString(nil, "OVERLAY", Fnt("GameFontHighlightSmall"))
       fs:SetPoint("LEFT", row, "LEFT", cx, 0)
       fs:SetWidth(c[2] - (ci == 1 and 6 or 0)); fs:SetJustifyH(c[3])
       if fs.SetWordWrap then fs:SetWordWrap(false) end
@@ -1560,7 +1585,7 @@ local function TrackerTable(parent, top, cols, rowsN)
     end
     rows[r] = row
   end
-  local footer = parent:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+  local footer = parent:CreateFontString(nil, "OVERLAY", Fnt("GameFontDisableSmall"))
   footer:SetPoint("TOPLEFT", parent, "TOPLEFT", x0, top - 18 - rowsN * 17 - 2)
   footer:SetWidth(total)
   footer:SetJustifyH("LEFT")
@@ -1569,15 +1594,15 @@ end
 
 local function Panel(parent, defs, x, title, valueX)
   local rows = {}
-  local head = parent:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+  local head = parent:CreateFontString(nil, "OVERLAY", Fnt("GameFontNormal"))
   head:SetPoint("TOPLEFT", parent, "TOPLEFT", x, -94)
   head:SetText(title)
   for i, d in ipairs(defs) do
     local y = -114 - (i - 1) * 16 - ((d[1] == "profit") and 6 or 0)
-    local lbl = parent:CreateFontString(nil, "OVERLAY", d[1] == "profit" and "GameFontNormal" or "GameFontNormalSmall")
+    local lbl = parent:CreateFontString(nil, "OVERLAY", d[1] == "profit" and "GameFontNormal" or Fnt("GameFontNormalSmall"))
     lbl:SetPoint("TOPLEFT", parent, "TOPLEFT", x, y)
     lbl:SetText(d[2])
-    local val = parent:CreateFontString(nil, "OVERLAY", d[1] == "profit" and "GameFontHighlight" or "GameFontHighlightSmall")
+    local val = parent:CreateFontString(nil, "OVERLAY", d[1] == "profit" and "GameFontHighlight" or Fnt("GameFontHighlightSmall"))
     val:SetPoint("TOPRIGHT", parent, "TOPLEFT", valueX, y)
     val:SetJustifyH("RIGHT")
     rows[d[1]] = val
@@ -1607,12 +1632,12 @@ local function BuildCumChart(parent)
   local bg = c:CreateTexture(nil, "BACKGROUND", nil, -8)
   bg:SetAllPoints()
   bg:SetColorTexture(0.035, 0.035, 0.045, 0.85)
-  local head = parent:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+  local head = parent:CreateFontString(nil, "OVERLAY", Fnt("GameFontNormal"))
   head:SetPoint("BOTTOMLEFT", c, "TOPLEFT", 0, 4)
   head:SetText("Cumulative profit")
   c.lines, c.used, c.labels = {}, 0, {}
   for i = 1, 4 do
-    local fs = c:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    local fs = c:CreateFontString(nil, "OVERLAY", Fnt("GameFontHighlightSmall"))
     fs:SetTextColor(0.62, 0.64, 0.70)
     c.labels[i] = fs
   end
@@ -1621,7 +1646,7 @@ local function BuildCumChart(parent)
   c.zero:SetSize(CUM_W, 1)
   c.endDot = c:CreateTexture(nil, "OVERLAY")
   c.endDot:SetSize(5, 5)
-  c.empty = c:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+  c.empty = c:CreateFontString(nil, "OVERLAY", Fnt("GameFontDisableSmall"))
   c.empty:SetPoint("CENTER")
   c.empty:SetText("No trades in this period")
   c:EnableMouse(true)
@@ -1630,7 +1655,7 @@ local function BuildCumChart(parent)
     local sr = self.series
     GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
     GameTooltip:AddLine("Cumulative profit", 1, 1, 1)
-    GameTooltip:AddDoubleLine("Start (" .. date("%b %d", sr.first * 86400 + 43200) .. ")", ProfitMoney(sr[1]), 0.8, 0.8, 0.8)
+    GameTooltip:AddDoubleLine("Start (" .. ns.DateText(sr.first * 86400 + 43200) .. ")", ProfitMoney(sr[1]), 0.8, 0.8, 0.8)
     GameTooltip:AddDoubleLine("Now", ProfitMoney(sr[#sr]), 0.8, 0.8, 0.8)
     local lo, hi = math.huge, -math.huge
     for _, v in ipairs(sr) do lo, hi = math.min(lo, v), math.max(hi, v) end
@@ -1690,7 +1715,7 @@ local function DrawCumChart(c, series)
   L[1]:ClearAllPoints(); L[1]:SetPoint("RIGHT", c, "TOPLEFT", -4, -6); L[1]:SetText(ns.MoneyShort(math.max(hi - pad, 0)))
   L[2]:ClearAllPoints(); L[2]:SetPoint("RIGHT", c, "BOTTOMLEFT", -4, 6)
   L[2]:SetText(lo + pad < 0 and ("-" .. ns.MoneyShort(-(lo + pad))) or "0")
-  L[3]:ClearAllPoints(); L[3]:SetPoint("TOPLEFT", c, "BOTTOMLEFT", 0, -3); L[3]:SetText(date("%b %d", series.first * 86400 + 43200))
+  L[3]:ClearAllPoints(); L[3]:SetPoint("TOPLEFT", c, "BOTTOMLEFT", 0, -3); L[3]:SetText(ns.DateText(series.first * 86400 + 43200))
   L[4]:ClearAllPoints(); L[4]:SetPoint("TOPRIGHT", c, "BOTTOMRIGHT", 0, -3); L[4]:SetText("today")
 end
 
@@ -1700,7 +1725,7 @@ local function BuildTrackerPage(page)
   bar:SetSize(700, 18)
   bar:SetPoint("TOPLEFT", page, "TOPLEFT", 18, -68)
   local function Caption(text, anchor, x)
-    local fs = bar:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+    local fs = bar:CreateFontString(nil, "OVERLAY", Fnt("GameFontDisableSmall"))
     fs:SetPoint("LEFT", anchor, anchor == bar and "LEFT" or "RIGHT", x, 0)
     fs:SetText(text)
     return fs
@@ -1802,7 +1827,7 @@ local function BuildTrackerPage(page)
     end)
     row:SetScript("OnLeave", function() GameTooltip:Hide() end)
   end
-  trackerUI.empty = ov:CreateFontString(nil, "OVERLAY", "GameFontDisable")
+  trackerUI.empty = ov:CreateFontString(nil, "OVERLAY", Fnt("GameFontDisable"))
   trackerUI.empty:SetPoint("TOPLEFT", ov, "TOPLEFT", 22, -292)
   trackerUI.empty:SetWidth(660)
   trackerUI.empty:SetJustifyH("LEFT")
@@ -1820,7 +1845,7 @@ local function BuildTrackerPage(page)
   local chartBtn = FlatButton(iv, "Price chart", 80)
   chartBtn:SetPoint("LEFT", back, "RIGHT", 4, 0)
   chartBtn:SetScript("OnClick", function() if state.link then SelectTab(1) end end)
-  trackerUI.itemNote = iv:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+  trackerUI.itemNote = iv:CreateFontString(nil, "OVERLAY", Fnt("GameFontDisableSmall"))
   trackerUI.itemNote:SetPoint("TOPLEFT", iv, "TOPLEFT", 396, -122)
   trackerUI.itemNote:SetWidth(330)
   trackerUI.itemNote:SetJustifyH("LEFT")
@@ -1960,7 +1985,7 @@ function RedrawTracker()
     local tr = trades[state.tradeOffset + r]
     if tr then
       local c = row.cells
-      c[1]:SetText(date("%b %d  %H:%M", tr[1]))
+      c[1]:SetText(ns.DateText(tr[1]) .. "  " .. date("%H:%M", tr[1]))
       c[2]:SetText(tr[2])
       c[3]:SetText(tr[3] and tostring(tr[3]) or "")
       c[4]:SetText((tr[3] and tr[3] > 0) and ns.Money(math.abs(tr[4]) / tr[3]) or "")
@@ -2177,7 +2202,7 @@ do
     scan:SetText("Scan auction house")
     scan:SetScript("OnClick", RequestScan)
     dealsUI.scan = scan
-    dealsUI.status = page:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    dealsUI.status = page:CreateFontString(nil, "OVERLAY", Fnt("GameFontHighlightSmall"))
     dealsUI.status:SetPoint("LEFT", scan, "RIGHT", 10, 0)
     dealsUI.status:SetWidth(250)
     dealsUI.status:SetJustifyH("LEFT")
@@ -2198,7 +2223,7 @@ do
       b:SetScript("OnClick", function() db.dealSort = v[1]; dealsUI.offset = 0; RedrawDeals() end)
       dealsUI.sortButtons[i] = b
     end
-    local cap2 = page:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+    local cap2 = page:CreateFontString(nil, "OVERLAY", Fnt("GameFontDisableSmall"))
     cap2:SetText("SORT")
     Place(cap2, 6)
     local discs = { 0.20, 0.35, 0.50 }
@@ -2210,7 +2235,7 @@ do
       b:SetScript("OnClick", function() db.dealDisc = d; dealsUI.offset = 0; RedrawDeals() end)
       dealsUI.discButtons[i] = b
     end
-    local cap = page:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+    local cap = page:CreateFontString(nil, "OVERLAY", Fnt("GameFontDisableSmall"))
     cap:SetText("BELOW MEDIAN")
     Place(cap, 6)
     -- the status text gets whatever room is left between the scan button and the controls
@@ -2230,10 +2255,10 @@ do
     skip:SetPoint("TOPLEFT", page, "TOPLEFT", 22 + 540, -98 - 18 - DEAL_ROWS * 17 + 3)
     local skipText = skip.text or skip.Text
     if not skipText then
-      skipText = skip:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+      skipText = skip:CreateFontString(nil, "OVERLAY", Fnt("GameFontHighlightSmall"))
       skipText:SetPoint("LEFT", skip, "RIGHT", 2, 0)
     end
-    skipText:SetFontObject("GameFontHighlightSmall")
+    skipText:SetFontObject(Fnt("GameFontHighlightSmall"))
     skipText:SetText("Skip falling markets")
     skip:SetChecked(db.dealSkipFalling)
     skip:SetScript("OnClick", function(self)
@@ -2277,7 +2302,7 @@ do
       end)
       row:SetScript("OnLeave", function() GameTooltip:Hide() end)
     end
-    dealsUI.empty = page:CreateFontString(nil, "OVERLAY", "GameFontDisable")
+    dealsUI.empty = page:CreateFontString(nil, "OVERLAY", Fnt("GameFontDisable"))
     dealsUI.empty:SetPoint("TOPLEFT", page, "TOPLEFT", 22, -124)
     dealsUI.empty:SetWidth(700)
     dealsUI.empty:SetJustifyH("LEFT")
@@ -2411,7 +2436,7 @@ do
     if last then
       local ago = time() - last.t
       dealsUI.footer:SetText(string.format("%d deals from %s auctions, scanned %s%s%s%s", n, last.n or "?",
-        ago < 3600 and (math.floor(ago / 60) .. " min ago") or date("%b %d %H:%M", last.t),
+        ago < 3600 and (math.floor(ago / 60) .. " min ago") or (ns.DateText(last.t) .. " " .. date("%H:%M", last.t)),
         last.src == "Auctionator" and " by Auctionator" or "",
         skipped > 0 and string.format(", %d falling hidden", skipped) or "",
         n > DEAL_ROWS and ". Scroll for more." or "."))
@@ -2591,10 +2616,10 @@ local function MakeCheck(label, key, tip)
   cb:SetSize(22, 22)
   local text = cb.text or cb.Text
   if not text then
-    text = cb:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    text = cb:CreateFontString(nil, "OVERLAY", Fnt("GameFontHighlightSmall"))
     text:SetPoint("LEFT", cb, "RIGHT", 2, 0)
   end
-  text:SetFontObject("GameFontHighlightSmall")
+  text:SetFontObject(Fnt("GameFontHighlightSmall"))
   text:SetText(label)
   cb:SetChecked(db[key])
   cb:SetScript("OnClick", function(self) db[key] = self:GetChecked() and true or false end)
@@ -2616,169 +2641,127 @@ local function MinimapButtonShown()
   return db.minimapButton
 end
 
-local OPTIONS = {
-  { "-", "Tooltips" },
-  { key = "tooltip", label = "Add price lines to item tooltips",
-    tip = "Price 7 days ago, 30-day trend and 7-day forecast on every item tooltip. Turning this off also skips all tooltip work." },
-  { key = "tooltipShift", label = "Only while holding Shift", indent = 18, needs = "tooltip",
-    tip = "Keep tooltips clean; hold Shift to see the price lines." },
-  { key = "tooltipBuys", label = "Show my last purchase", indent = 18, needs = "tooltip" },
-  { "-", "Purchases" },
-  { key = "showPurchases", label = "Show my purchases on the chart",
-    tip = "Marks each auction house purchase you've made with this addon installed, and draws a line at the last price you paid." },
-  { "-", "Auction house" },
-  { key = "autoOpen", label = "Open with the auction house" },
-  { key = "dock", label = "Dock beside the auction house", onChange = function() if frame then PlaceFrame() end end },
-  { key = "follow", label = "Follow the item I'm viewing" },
-  { "-", "Window" },
-  { key = "size", label = "Window size", choices = { { 0.8, "80%" }, { 1, "100%" }, { 1.15, "115%" }, { 1.3, "130%" } },
-    tip = "Or drag the grip in the window's bottom-right corner for any size from 60% to 150%. When docked, the window never grows past the space beside the auction house.",
-    onChange = function() if frame then if not dockedToAH then SavePosition() end; PlaceFrame(not dockedToAH) end end },
-  { "-", "Other" },
-  { key = "minimapButton", label = "Show minimap button", get = MinimapButtonShown,
-    onChange = function() if UpdateLaunchers then UpdateLaunchers() end end },
+---------------------------------------------------------------------------
+-- Customisation: fonts (game + SharedMedia), window skin, opacity, minimap icon, colours.
+-- Everything here runs only when a setting changes (or once at login if it isn't the default).
+---------------------------------------------------------------------------
+Looks.FONT_FILES = {
+  { "Friz Quadrata", "Fonts\\FRIZQT__.TTF" }, { "Arial Narrow", "Fonts\\ARIALN.TTF" },
+  { "Morpheus", "Fonts\\MORPHEUS.TTF" }, { "Skurri", "Fonts\\SKURRI.TTF" },
+  { "Liberation Sans", MEDIA .. "LiberationSans-Regular.ttf" },
 }
+-- SharedMedia, only if another addon already provides it (nothing is bundled for this)
+function Looks.LSM() return LibStub and LibStub("LibSharedMedia-3.0", true) end
 
-local APPEARANCE = {
-  { "-", "Chart appearance" },
-  { preset = true, label = "Preset", choices = { { "game", "Game" }, { "scientific", "Scientific" } },
-    tip = "Scientific is a dark take on R's ggplot2 theme_bw(): panel border, fine grid, point markers, " ..
-          "colour-blind-safe colours, clean type, axis titles, caption and legend. Any change below makes it Custom." },
-  { skey = "panel", label = "Background", choices = { { "black", "Black" }, { "dark", "Dark" }, { "charcoal", "Charcoal" } } },
-  { skey = "grid", label = "Gridlines", choices = { { "none", "None" }, { "major", "Major" }, { "fine", "Fine" } } },
-  { skey = "palette", label = "Colours", choices = { { "classic", "Classic" }, { "okabe", "Okabe-Ito" }, { "viridis", "Viridis" } },
-    tip = "Okabe-Ito and Viridis are colour-blind-safe palettes widely used in scientific figures." },
-  { skey = "width", label = "Line width", choices = { { "thin", "Thin" }, { "normal", "Normal" }, { "thick", "Thick" } } },
-  { skey = "points", label = "Data points", choices = { { "none", "None" }, { "circle", "Dot" }, { "ring", "Ring" }, { "triangle", "Tri" } } },
-  { skey = "band", label = "Forecast range", choices = { { "shaded", "Shaded" }, { "lines", "Lines" } } },
-  { skey = "legend", label = "Legend", choices = { { "off", "Off" }, { "left", "Left" }, { "right", "Right" } } },
-  { skey = "font", label = "Chart font", choices = { { "game", "Game" }, { "clean", "Clean" } },
-    tip = "Clean uses Liberation Sans (bundled; metrically compatible with Arial/Helvetica, the usual ggplot look)." },
-  { skey = "supply", label = "Supply strip (quantity listed)", check = true,
-    tip = "Bars along the bottom of the chart showing how many were listed each day, from Auctionator's scans." },
-  { skey = "reset", label = "Weekly reset marker", check = true,
-    tip = "A faint line at each weekly reset, using the game's own reset time for your region." },
-  { skey = "border", label = "Panel border", check = true },
-  { skey = "ticks", label = "Tick marks", check = true },
-  { skey = "fill", label = "Shade under price line", check = true },
-  { skey = "titles", label = "Axis titles and caption", check = true,
-    tip = "Adds axis titles and a caption with the number of days, the forecast model and what the band means." },
+function Looks.FontPath(name)
+  if not name or name == "game" then return nil end
+  for _, f in ipairs(Looks.FONT_FILES) do if f[1] == name then return f[2] end end
+  local lsm = Looks.LSM()
+  return lsm and lsm:Fetch("font", name, true) or nil
+end
+
+function Looks.ApplyFonts()
+  local path, scale = Looks.FontPath(db.font), db.textSize or 1
+  for tpl, obj in pairs(FONT_OBJ) do
+    local bp, bs, bf = _G[tpl]:GetFont()
+    local ok = false
+    if path then local r = obj:SetFont(path, bs * scale, bf or ""); ok = r ~= false end
+    if not ok then obj:SetFont(bp, bs * scale, bf or "") end
+  end
+  local clean = CleanFont()
+  if clean then clean:SetFont(MEDIA .. "LiberationSans-Regular.ttf", 10 * scale, "") end
+end
+
+Looks.SKINS = {
+  dark  = { bg = { 0.055, 0.058, 0.070, 0.96 }, edge = { 0.32, 0.33, 0.38, 0.9 } },
+  glass = { bg = { 0.020, 0.025, 0.035, 0.62 }, edge = { 1.00, 0.82, 0.20, 0.30 } },
 }
+-- the game template's own art, hidden by the flat skins
+function Looks.TemplateArt()
+  local f = frame
+  return { f.NineSlice, f.TopTileStreaks, f.PortraitContainer or f.portrait, f.Inset and f.Inset.NineSlice, f.TitleBg, f.icon }
+end
+
+function Looks.ApplySkin()
+  if not frame then return end
+  local skin, a = Looks.SKINS[db.skin], db.bgAlpha or 1
+  local game = not skin
+  for _, r in pairs(Looks.TemplateArt()) do r:SetShown(game) end
+  local bgs = { frame.Bg, frame.Inset and frame.Inset.Bg }
+  for _, r in pairs(bgs) do r:SetShown(game); r:SetAlpha(a) end
+  if game and not frame.flat then return end
+  if not frame.flat then -- made the first time a flat skin is picked
+    local edge = frame:CreateTexture(nil, "BACKGROUND", nil, -8)
+    edge:SetAllPoints()
+    local bg = frame:CreateTexture(nil, "BACKGROUND", nil, -7)
+    bg:SetPoint("TOPLEFT", 1, -1)
+    bg:SetPoint("BOTTOMRIGHT", -1, 1)
+    local icon = frame:CreateTexture(nil, "ARTWORK")
+    icon:SetSize(34, 34)
+    icon:SetPoint("TOPLEFT", 20, -27)
+    icon:SetTexture(ns.ICON)
+    frame.flat = { edge = edge, bg = bg, icon = icon }
+  end
+  local fl = frame.flat
+  for _, r in pairs(fl) do r:SetShown(not game) end
+  if skin then
+    fl.edge:SetColorTexture(skin.edge[1], skin.edge[2], skin.edge[3], skin.edge[4] * math.max(a, 0.5))
+    fl.bg:SetColorTexture(skin.bg[1], skin.bg[2], skin.bg[3], skin.bg[4] * a)
+  end
+end
+
+Looks.MINIMAP_ICONS = {
+  { "addon", ns.ICON }, { "coin", "Interface\\Icons\\INV_Misc_Coin_01" }, { "silver", "Interface\\Icons\\INV_Misc_Coin_03" },
+  { "ledger", "Interface\\Icons\\INV_Misc_Note_01" }, { "scroll", "Interface\\Icons\\INV_Scroll_03" },
+  { "bag", "Interface\\Icons\\INV_Misc_Bag_10" },
+}
+function Looks.MinimapIconPath()
+  for _, ic in ipairs(Looks.MINIMAP_ICONS) do if ic[1] == db.minimapIcon then return ic[2] end end
+  return ns.ICON
+end
+
+-- applied together whenever a look setting changes
+function Looks.ApplyLooks()
+  ns.SetMoneyStyle(db.money)
+  ns.SetDateStyle(db.dateFmt)
+  if db.font ~= "game" or db.textSize ~= 1 then Looks.ApplyFonts() end -- defaults: nothing to do
+  Looks.ApplySkin()
+  if Looks.minimapIcon then Looks.minimapIcon:SetTexture(Looks.MinimapIconPath()) end
+end
 
 -- OptionsChanged is declared above PlaceFrame; set below, re-syncs every options view
 
-local function AddTip(widget, title, tip)
-  if not tip then return end
-  widget:HookScript("OnEnter", function(self)
-    GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
-    GameTooltip:AddLine(title, 1, 1, 1)
-    GameTooltip:AddLine(tip, 0.8, 0.8, 0.8, true)
-    GameTooltip:Show()
-  end)
-  widget:HookScript("OnLeave", function() GameTooltip:Hide() end)
-end
-
-local optionViews = {}
-
-local function BuildOptions(parent, x, y, list)
-  local rows = {}
-  local first = true
-  for _, o in ipairs(list) do
-    if o[1] == "-" then
-      y = y - (first and 0 or 8)
-      local h = parent:CreateFontString(nil, "OVERLAY", "GameFontNormal")
-      h:SetPoint("TOPLEFT", x, y)
-      h:SetText(o[2])
-      y = y - 18
-    elseif o.choices then
-      local lbl = parent:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-      lbl:SetPoint("TOPLEFT", x, y - 4)
-      lbl:SetText(o.label)
-      local row = { buttons = {} }
-      local prev
-      for i, ch in ipairs(o.choices) do
-        local b = FlatButton(parent, ch[2], (#o.choices >= 4) and 44 or 60)
-        if prev then b:SetPoint("LEFT", prev, "RIGHT", 2, 0) else b:SetPoint("TOPLEFT", x + 92, y - 1) end
-        b.value = ch[1]
-        b:SetScript("OnClick", function()
-          if o.preset then
-            local p = STYLE_PRESETS[ch[1]]
-            for k, v in pairs(p) do db.style[k] = v end
-            db.style.preset = ch[1]
-          elseif o.key then
-            db[o.key] = ch[1]
-            if o.onChange then o.onChange() end
-          else
-            db.style[o.skey] = ch[1]
-            db.style.preset = "custom"
-          end
-          OptionsChanged()
-        end)
-        if i == 1 then AddTip(b, o.label, o.tip) end
-        row.buttons[i] = b
-        prev = b
-      end
-      function row:Sync()
-        local cur = o.preset and db.style.preset or (o.key and db[o.key]) or db.style[o.skey]
-        for _, b in ipairs(self.buttons) do
-          local v = b.value
-          b:SetActive(type(v) == "number" and type(cur) == "number" and math.abs(v - cur) < 0.005 or v == cur)
-        end
-      end
-      rows[#rows + 1] = row
-      y = y - 22
-    else
-      local cb = CreateFrame("CheckButton", nil, parent, "UICheckButtonTemplate")
-      cb:SetSize(22, 22)
-      cb:SetPoint("TOPLEFT", x + (o.indent or 0) - 3, y)
-      local text = cb.text or cb.Text
-      if not text then
-        text = cb:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-        text:SetPoint("LEFT", cb, "RIGHT", 2, 0)
-      end
-      text:SetFontObject("GameFontHighlightSmall")
-      text:SetText(o.label)
-      cb.label = text
-      cb:SetScript("OnClick", function(self)
-        local on = self:GetChecked() and true or false
-        if o.check then
-          db.style[o.skey] = on
-          db.style.preset = "custom"
-        else
-          db[o.key] = on
-        end
-        if o.onChange then o.onChange() end
-        OptionsChanged()
-      end)
-      AddTip(cb, o.label, o.tip)
-      function cb:Sync()
-        local on
-        if o.check then on = db.style[o.skey]
-        elseif o.get then on = o.get()
-        else on = db[o.key] end
-        self:SetChecked(on and true or false)
-        local enabled = not o.needs or db[o.needs]
-        if enabled then self:Enable(); self.label:SetTextColor(1, 1, 1)
-        else self:Disable(); self.label:SetTextColor(0.5, 0.5, 0.5) end
-      end
-      rows[#rows + 1] = cb
-      y = y - 22
-    end
-    first = false
-  end
-  local view = { rows = rows }
-  function view:Sync() for _, r in ipairs(self.rows) do r:Sync() end end
-  optionViews[#optionViews + 1] = view
-  parent:HookScript("OnShow", function() view:Sync() end)
-  view:Sync()
-  return y
-end
-
 function OptionsChanged()
-  for _, v in ipairs(optionViews) do v:Sync() end
+  if ns.SyncOptionViews then ns.SyncOptionViews() end -- only once the options addon is loaded
   if frame and frame.tooltipCheck then frame.tooltipCheck:SetChecked(db.tooltip and true or false) end
   if frame and frame:IsShown() then Refresh() end
 end
+
+-- The options UI lives in a load-on-demand addon (AuctionatorPriceHistory_Options), so its code
+-- only takes memory after you first open Options or the settings page.
+function ns.LoadOptions()
+  if ns.BuildOptionsPopup then return true end
+  local load = (C_AddOns and C_AddOns.LoadAddOn) or LoadAddOn
+  local ok, reason = false, "missing"
+  if load then ok, reason = load("AuctionatorPriceHistory_Options") end
+  if not ns.BuildOptionsPopup then
+    print("|cffff5050Price History:|r couldn't load the options (" .. tostring(reason) ..
+      "). Make sure the AuctionatorPriceHistory_Options folder is installed and enabled.")
+    return false
+  end
+  return true
+end
+
+-- what the options addon needs from this file
+ns.ui = {
+  FlatButton = FlatButton, Fnt = Fnt, FONT_SMALL = FONT_SMALL, Looks = Looks,
+  COL = COL, MA_COL = MA_COL, STYLE_PRESETS = STYLE_PRESETS,
+  ApplyStyle = function() ApplyStyle() end, PlaceFrame = function(u) PlaceFrame(u) end,
+  SavePosition = function() SavePosition() end, MinimapButtonShown = MinimapButtonShown,
+  UpdateLaunchers = function() if UpdateLaunchers then UpdateLaunchers() end end,
+  Frame = function() return frame end, Docked = function() return dockedToAH end,
+  OptionsChanged = function() OptionsChanged() end,
+}
 
 local settingsBuilt = false
 function ns.BuildSettingsPanel()
@@ -2786,42 +2769,20 @@ function ns.BuildSettingsPanel()
   settingsBuilt = true
   local panel = CreateFrame("Frame")
   panel.name = "Auctionator Price History"
-  local title = panel:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
+  local title = panel:CreateFontString(nil, "OVERLAY", Fnt("GameFontNormalLarge"))
   title:SetPoint("TOPLEFT", 16, -16)
   title:SetText("Auctionator Price History")
-  local sub = panel:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+  local sub = panel:CreateFontString(nil, "OVERLAY", Fnt("GameFontHighlightSmall"))
   sub:SetPoint("TOPLEFT", title, "BOTTOMLEFT", 0, -6)
   sub:SetText("Type /aph to open the price chart.")
   panel:SetScript("OnShow", function(self)
     if self.built then return end
     self.built = true -- controls are created the first time the page is opened
-    BuildOptions(self, 16, -60, OPTIONS)
-    BuildOptions(self, 300, -60, APPEARANCE)
+    if ns.LoadOptions() then ns.BuildSettingsSections(self) end
   end)
   local category = Settings.RegisterCanvasLayoutCategory(panel, panel.name)
   Settings.RegisterAddOnCategory(category)
   ns.settingsCategory = category
-end
-
-local function BuildOptionsPopup(anchor)
-  local pop = CreateFrame("Frame", nil, frame)
-  pop:SetFrameStrata("DIALOG")
-  pop:SetSize(580, 10)
-  pop:SetPoint("BOTTOMRIGHT", anchor, "TOPRIGHT", 0, 6)
-  pop:EnableMouse(true)
-  local border = pop:CreateTexture(nil, "BACKGROUND", nil, -8)
-  border:SetAllPoints()
-  border:SetColorTexture(1, 0.82, 0.2, 0.35)
-  local bg = pop:CreateTexture(nil, "BACKGROUND", nil, -7)
-  bg:SetPoint("TOPLEFT", 1, -1)
-  bg:SetPoint("BOTTOMRIGHT", -1, 1)
-  bg:SetColorTexture(0.06, 0.06, 0.08, 0.97)
-  local b1 = BuildOptions(pop, 12, -10, OPTIONS)
-  local b2 = BuildOptions(pop, 252, -10, APPEARANCE)
-  pop:SetHeight(-math.min(b1, b2) + 8)
-  pop:Hide()
-  frame:HookScript("OnHide", function() pop:Hide() end)
-  return pop
 end
 
 function SelectTab(i)
@@ -2957,7 +2918,7 @@ do
   end
 
   function BuildPerfStrip()
-    frame.perfText = frame:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    frame.perfText = frame:CreateFontString(nil, "OVERLAY", Fnt("GameFontHighlightSmall"))
     frame.perfText:SetPoint("BOTTOMLEFT", frame, "BOTTOMLEFT", 12, 9)
     frame.perfText:SetJustifyH("LEFT")
     local hit = CreateFrame("Frame", nil, frame)
@@ -3054,12 +3015,18 @@ function BuildFrame()
     end
   end)
   tinsert(UISpecialFrames, frame:GetName())
+  frame:HookScript("OnShow", function()
+    if db.openRange ~= "last" then
+      db.window = db.openRange
+      if chart.refreshToolbar then chart.refreshToolbar() end
+    end
+  end)
 
   if frame.SetTitle then frame:SetTitle("Auctionator Price History")
   else
     local t = frame.TitleText or (frame.TitleContainer and frame.TitleContainer.TitleText)
     if not t then
-      t = frame:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
+      t = frame:CreateFontString(nil, "OVERLAY", Fnt("GameFontHighlight"))
       t:SetPoint("TOP", 0, -5)
     end
     t:SetText("Auctionator Price History")
@@ -3077,7 +3044,7 @@ function BuildFrame()
   end
   SetPortrait(ns.ICON)
 
-  frame.itemName = frame:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
+  frame.itemName = frame:CreateFontString(nil, "OVERLAY", Fnt("GameFontNormalLarge"))
   frame.itemName:SetPoint("TOPLEFT", 66, -34)
   frame.itemName:SetWidth(420)
   frame.itemName:SetJustifyH("LEFT")
@@ -3093,7 +3060,7 @@ function BuildFrame()
     if t ~= "" then SetItem(t) end
   end)
   input:SetScript("OnEscapePressed", input.ClearFocus)
-  local hint = input:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+  local hint = input:CreateFontString(nil, "OVERLAY", Fnt("GameFontDisableSmall"))
   hint:SetPoint("RIGHT", input, "LEFT", -10, 0)
   hint:SetText("Item / shift-click:")
 
@@ -3115,7 +3082,7 @@ function BuildFrame()
   frame:SetScript("OnReceiveDrag", OnDrop)
   frame:SetScript("OnMouseUp", function() if GetCursorInfo() then OnDrop() end end)
 
-  frame.empty = frame:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+  frame.empty = frame:CreateFontString(nil, "OVERLAY", Fnt("GameFontNormal"))
   frame.empty:SetPoint("CENTER", 0, -10)
   frame.empty:SetJustifyH("CENTER")
 
@@ -3169,7 +3136,8 @@ function BuildFrame()
   optionsBtn:SetText("Options")
   local pop
   optionsBtn:SetScript("OnClick", function()
-    pop = pop or BuildOptionsPopup(optionsBtn) -- built on first use
+    if not ns.LoadOptions() then return end
+    pop = pop or ns.BuildOptionsPopup(optionsBtn) -- built on first use
     pop:SetShown(not pop:IsShown())
   end)
   local follow = MakeCheck("Follow AH", "follow",
@@ -3183,6 +3151,7 @@ function BuildFrame()
 
   frame:SetScript("OnHide", function() GameTooltip:Hide() end)
   BuildPerfStrip()
+  if db.skin ~= "game" or db.bgAlpha ~= 1 then Looks.ApplySkin() end
   frame:Hide()
   PlaceFrame()
   SelectTab(db.tab or 1)
@@ -3560,7 +3529,7 @@ local function AddTooltipLines(tt, link, needShow)
     local b = buys[#buys]
     local line = buyLineCache[b]
     if not line then
-      line = ns.MoneyTag(b.u) .. (b.q and b.q > 1 and (" x" .. b.q) or "") .. "  |cff999999" .. date("%b %d", b.t) .. "|r"
+      line = ns.MoneyTag(b.u) .. (b.q and b.q > 1 and (" x" .. b.q) or "") .. "  |cff999999" .. ns.DateText(b.t) .. "|r"
       buyLineCache[b] = line
     end
     tt:AddDoubleLine("Your last buy", line, COL.buy[1], COL.buy[2], COL.buy[3])
@@ -3754,7 +3723,8 @@ local function CreateMinimapButton()
   local icon = b:CreateTexture(nil, "ARTWORK")
   icon:SetSize(20, 20)
   icon:SetPoint("CENTER")
-  icon:SetTexture(ns.ICON)
+  icon:SetTexture(Looks.MinimapIconPath())
+  Looks.minimapIcon = icon
   local border = b:CreateTexture(nil, "OVERLAY")
   border:SetSize(53, 53)
   border:SetPoint("TOPLEFT")

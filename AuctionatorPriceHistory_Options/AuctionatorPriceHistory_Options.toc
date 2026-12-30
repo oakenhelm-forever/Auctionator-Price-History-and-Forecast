@@ -1,0 +1,11 @@
+## Interface: 16001
+## Title: Auctionator Price History (Options)
+## Notes: Settings for Auctionator Price History. Loads only when you open Options, so it costs nothing until then.
+## Author: You
+## Version: 1.14.1
+## IconTexture: Interface\AddOns\AuctionatorPriceHistory\Media\Icon
+## Dependencies: AuctionatorPriceHistory
+## Group: AuctionatorPriceHistory
+## LoadOnDemand: 1
+
+Options.lua

@@ -4,10 +4,10 @@ Price-history charts, forecasts and a profit tracker built on the prices [Auctio
 
 > **Disclosure:** this addon was built with AI. Nothing tracked price history and what I'd paid well, so I made a simple tool that does.
 
-**Requires:** Auctionator. Pure Lua and the WoW API; no other libraries.
+**Requires:** Auctionator. Pure Lua and the WoW API; no libraries bundled. Fonts from SharedMedia are offered if another addon already provides it.
 
 ## Install
-1. Unzip into `World of Warcraft\_forever_\Interface\AddOns\`, so you end up with `AddOns\AuctionatorPriceHistory\AuctionatorPriceHistory.toc`.
+1. Unzip into `World of Warcraft\_forever_\Interface\AddOns\`. You get two folders: `AuctionatorPriceHistory` and `AuctionatorPriceHistory_Options`. Keep both; the options folder only loads when you open Options, so it costs no memory until then.
 2. Restart the game. If it shows as out of date after a patch, tick **Load out of date AddOns**.
 
 ## Features
@@ -18,7 +18,7 @@ Price-history charts, forecasts and a profit tracker built on the prices [Auctio
 - **Profit tab:** spent, sales, AH cut, deposits and profit, with a cumulative chart, per item and per character.
 - **AH integration:** docks beside the auction house and follows what you view in Auctionator or the standard AH.
 - **Tooltips:** price 7 days ago, trend, forecast, your last buy (optional, or Shift-only).
-- **Customisable:** Game or Scientific chart styles, colour-blind-safe palettes, pick-your-own stats.
+- **Customisable** (Options has General, Window, Text and Chart sections): Game, Dark or Glass window skin, background opacity, window size, the chart's range on open, minimap icon, font (game fonts, Liberation Sans or SharedMedia), text size, money format (12g 40s, 12.4g or coin icons), date format (Dec 28, 12/28 or 28/12), Game or Scientific chart styles, colour-blind-safe palettes, your own colours per line, and pick-your-own stats.
 - **Lightweight:** work only runs when you change item, range or tab, and a CPU/memory readout shows the cost.
 
 ## Commands
